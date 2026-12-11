@@ -12,8 +12,8 @@ directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11", "wayland"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 keyring = { package = "keyring-core", version = "1.0.1" }
-ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
 x509-parser = { version = "=0.18.1", default-features = false }
 ring = "=0.17.14"
@@ -33,7 +33,7 @@ tar = "0.4"
 [dev-dependencies]
 tempfile = "3"
 rcgen = "0.14"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [lints.rust]
 unsafe_code = "forbid"
