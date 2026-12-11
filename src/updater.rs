@@ -63,6 +63,18 @@ pub struct StagedUpdate {
     executable_sha256: [u8; 32],
 }
 
+impl StagedUpdate {
+    /// Test-only placeholder; paths are not validated for launch.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            launch_path: PathBuf::from("/tmp/dirlark-staged-test"),
+            executable_path: PathBuf::from("/tmp/dirlark-staged-test/dirlark"),
+            executable_sha256: [0; 32],
+        }
+    }
+}
+
 pub struct Updater {
     commands: tokio::sync::mpsc::UnboundedSender<CommandMessage>,
     states: mpsc::Receiver<State>,
@@ -180,10 +192,16 @@ async fn run(
         }
     };
     let mut available: Option<(String, String, String, String)> = None;
+    let mut staged: Option<(String, StagedUpdate)> = None;
     let mut check = tokio::time::interval(Duration::from_secs(60 * 60 * 24));
     loop {
         tokio::select! {
             _ = check.tick() => {
+                // A staged Ready update must stay restartable across background polls.
+                if let Some(state) = ready_if_staged(&staged) {
+                    send_state(&states, &ctx, state);
+                    continue;
+                }
                 match latest_release(&client).await {
                     Ok(Some(found)) => {
                         available = Some(found.clone());
@@ -195,6 +213,11 @@ async fn run(
             }
             message = commands.recv() => match message {
                 Some(CommandMessage::CheckNow) => {
+                    // Do not drop an already-staged Ready update when the user re-checks.
+                    if let Some(state) = ready_if_staged(&staged) {
+                        send_state(&states, &ctx, state);
+                        continue;
+                    }
                     send_state(&states, &ctx, State::Checking);
                     match latest_release(&client).await {
                         Ok(Some(found)) => {
@@ -212,7 +235,10 @@ async fn run(
                     let version = found.0.clone();
                     send_state(&states, &ctx, State::Downloading { version: version.clone() });
                     match stage_release(&client, &found).await {
-                        Ok(update) => send_state(&states, &ctx, State::Ready { version, update }),
+                        Ok(update) => {
+                            staged = Some((version.clone(), update.clone()));
+                            send_state(&states, &ctx, State::Ready { version, update });
+                        }
                         Err(_) => send_state(&states, &ctx, State::Failed("Update could not be verified or staged".into())),
                     }
                 },
@@ -226,6 +252,14 @@ async fn run(
             }
         }
     }
+}
+
+/// When an update is already staged, CheckNow / background poll must keep Ready.
+fn ready_if_staged(staged: &Option<(String, StagedUpdate)>) -> Option<State> {
+    staged.as_ref().map(|(version, update)| State::Ready {
+        version: version.clone(),
+        update: update.clone(),
+    })
 }
 
 fn send_state(states: &mpsc::Sender<State>, ctx: &eframe::egui::Context, state: State) {
@@ -835,5 +869,21 @@ mod tests {
             &executable,
             &update.executable_sha256
         ));
+    }
+
+    #[test]
+    fn check_now_preserves_already_staged_ready_update() {
+        let update = StagedUpdate::for_test();
+        let staged = Some(("1.2.3".into(), update.clone()));
+        assert_eq!(
+            ready_if_staged(&staged),
+            Some(State::Ready {
+                version: "1.2.3".into(),
+                update,
+            })
+        );
+        assert_eq!(ready_if_staged(&None), None);
+        // Without a staged payload, CheckNow is free to enter Checking / Available / Current.
+        assert!(ready_if_staged(&None).is_none());
     }
 }

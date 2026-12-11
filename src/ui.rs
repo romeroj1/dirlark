@@ -2711,6 +2711,56 @@ fn display(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec())
         .unwrap_or_else(|_| format!("base64: {}", STANDARD.encode(bytes)))
 }
+
+/// Whether the updater header pill should render for this state machine snapshot.
+fn update_pill_visible(
+    enabled: bool,
+    state: &crate::updater::State,
+    feedback: bool,
+    dismissed: bool,
+) -> bool {
+    if !enabled {
+        return feedback && !dismissed;
+    }
+    match state {
+        // Actionable / in-progress states ignore dismiss so Download/Restart stay reachable.
+        crate::updater::State::Available { .. }
+        | crate::updater::State::Downloading { .. }
+        | crate::updater::State::Ready { .. } => true,
+        crate::updater::State::Checking | crate::updater::State::Failed(_) => !dismissed,
+        crate::updater::State::Current => feedback && !dismissed,
+    }
+}
+
+/// Quiet Current / Failed / disabled notices may be dismissed; Available and Ready may not.
+fn update_pill_dismissible(state: &crate::updater::State) -> bool {
+    !matches!(
+        state,
+        crate::updater::State::Available { .. }
+            | crate::updater::State::Downloading { .. }
+            | crate::updater::State::Ready { .. }
+    )
+}
+
+/// Two-step discard clicks while a pending write draft exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscardClick {
+    Discard,
+    Confirm,
+    Keep,
+}
+/// Returns `(armed, should_clear_pending)` after one discard-control click.
+fn apply_discard_draft(armed: bool, pending_len: usize, click: DiscardClick) -> (bool, bool) {
+    if pending_len == 0 {
+        return (false, false);
+    }
+    match click {
+        DiscardClick::Discard if !armed => (true, false),
+        DiscardClick::Confirm if armed => (false, true),
+        DiscardClick::Keep => (false, false),
+        _ => (armed, false),
+    }
+}
 fn theme_name(preference: egui::ThemePreference) -> Option<String> {
     match preference {
         egui::ThemePreference::Dark => Some("dark".into()),
@@ -2780,19 +2830,16 @@ impl Workspace {
     fn updater_pill(&mut self, ui: &mut egui::Ui) {
         let enabled = self.updater.enabled();
         let state = self.updater.state().clone();
-        let show = match &state {
-            crate::updater::State::Checking
-            | crate::updater::State::Available { .. }
-            | crate::updater::State::Downloading { .. }
-            | crate::updater::State::Ready { .. }
-            | crate::updater::State::Failed(_) => enabled && !self.update_pill_dismissed,
-            crate::updater::State::Current => {
-                enabled && self.update_feedback && !self.update_pill_dismissed
-            }
-        } || (!enabled && self.update_feedback && !self.update_pill_dismissed);
+        let show = update_pill_visible(
+            enabled,
+            &state,
+            self.update_feedback,
+            self.update_pill_dismissed,
+        );
         if !show {
             return;
         }
+        let dismissible = update_pill_dismissible(&state);
         let p = theme::colors(ui);
         let (stroke, icon, label, busy) = if !enabled {
             (
@@ -2884,10 +2931,12 @@ impl Workspace {
                             _ => {}
                         }
                     }
-                    if ui
-                        .small_button("×")
-                        .on_hover_text("Dismiss update notice")
-                        .clicked()
+                    // Available / Downloading / Ready stay visible until acted on.
+                    if dismissible
+                        && ui
+                            .small_button("×")
+                            .on_hover_text("Dismiss update notice")
+                            .clicked()
                     {
                         self.update_pill_dismissed = true;
                         self.update_feedback = false;
@@ -3079,21 +3128,34 @@ impl Workspace {
                             self.preview = true;
                             self.discard_draft_armed = false;
                         }
-                        if self.discard_draft_armed {
+                        let click = if self.discard_draft_armed {
                             if ui
                                 .button(format!("Confirm discard {pending_count} writes"))
                                 .clicked()
                             {
+                                Some(DiscardClick::Confirm)
+                            } else if ui.button("Keep draft").clicked() {
+                                Some(DiscardClick::Keep)
+                            } else {
+                                None
+                            }
+                        } else if ui.button("Discard draft").clicked() {
+                            Some(DiscardClick::Discard)
+                        } else {
+                            None
+                        };
+                        if let Some(click) = click {
+                            let (armed, clear) = apply_discard_draft(
+                                self.discard_draft_armed,
+                                self.pending.len(),
+                                click,
+                            );
+                            self.discard_draft_armed = armed;
+                            if clear {
                                 self.pending.clear();
                                 self.expected = None;
                                 self.destructive_confirmed = false;
-                                self.discard_draft_armed = false;
                             }
-                            if ui.button("Keep draft").clicked() {
-                                self.discard_draft_armed = false;
-                            }
-                        } else if ui.button("Discard draft").clicked() {
-                            self.discard_draft_armed = true;
                         }
                     });
                     ui.separator();
@@ -3123,7 +3185,11 @@ impl Workspace {
             self.certificate_viewer = None;
         }
         if self.about_open {
-            self.about_open = about::show(&ctx);
+            let about = about::show(&ctx);
+            self.about_open = about.open;
+            if about.check_updates {
+                self.request_update_check();
+            }
         }
         let capture_ready = !self.busy;
         #[cfg(debug_assertions)]
@@ -4727,5 +4793,147 @@ mod tests {
                 "rc {rc} missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn update_pill_state_machine_keeps_available_and_ready_visible() {
+        let available = crate::updater::State::Available {
+            version: "1.2.3".into(),
+            archive_url: String::new(),
+            sums_url: String::new(),
+            asset_name: String::new(),
+        };
+        let ready = crate::updater::State::Ready {
+            version: "1.2.3".into(),
+            update: crate::updater::StagedUpdate::for_test(),
+        };
+        let downloading = crate::updater::State::Downloading {
+            version: "1.2.3".into(),
+        };
+        assert!(update_pill_visible(true, &available, false, true));
+        assert!(update_pill_visible(true, &ready, false, true));
+        assert!(update_pill_visible(true, &downloading, false, true));
+        assert!(!update_pill_dismissible(&available));
+        assert!(!update_pill_dismissible(&ready));
+        assert!(!update_pill_dismissible(&downloading));
+        assert!(update_pill_dismissible(&crate::updater::State::Current));
+        assert!(update_pill_dismissible(&crate::updater::State::Failed(
+            "boom".into()
+        )));
+        assert!(update_pill_dismissible(&crate::updater::State::Checking));
+        assert!(!update_pill_visible(
+            true,
+            &crate::updater::State::Current,
+            false,
+            false
+        ));
+        assert!(update_pill_visible(
+            true,
+            &crate::updater::State::Current,
+            true,
+            false
+        ));
+        assert!(!update_pill_visible(
+            true,
+            &crate::updater::State::Current,
+            true,
+            true
+        ));
+        assert!(!update_pill_visible(
+            true,
+            &crate::updater::State::Failed("x".into()),
+            true,
+            true
+        ));
+        assert!(update_pill_visible(
+            false,
+            &crate::updater::State::Current,
+            true,
+            false
+        ));
+        assert!(!update_pill_visible(
+            false,
+            &crate::updater::State::Current,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn discard_draft_requires_two_steps_before_clearing() {
+        assert_eq!(
+            apply_discard_draft(false, 3, DiscardClick::Discard),
+            (true, false)
+        );
+        assert_eq!(
+            apply_discard_draft(true, 3, DiscardClick::Confirm),
+            (false, true)
+        );
+        assert_eq!(
+            apply_discard_draft(true, 3, DiscardClick::Keep),
+            (false, false)
+        );
+        assert_eq!(
+            apply_discard_draft(false, 3, DiscardClick::Confirm),
+            (false, false)
+        );
+        assert_eq!(
+            apply_discard_draft(false, 0, DiscardClick::Discard),
+            (false, false)
+        );
+        let mut workspace = Workspace::from_path(egui::Context::default(), None, None, false);
+        workspace.pending = vec![crate::ldif::Change::Delete("cn=a,dc=x".into())];
+        assert!(!workspace.discard_draft_armed);
+        let (armed, clear) = apply_discard_draft(
+            workspace.discard_draft_armed,
+            workspace.pending.len(),
+            DiscardClick::Discard,
+        );
+        workspace.discard_draft_armed = armed;
+        assert!(workspace.discard_draft_armed);
+        assert!(!clear);
+        assert_eq!(workspace.pending.len(), 1);
+        let (armed, clear) = apply_discard_draft(
+            workspace.discard_draft_armed,
+            workspace.pending.len(),
+            DiscardClick::Confirm,
+        );
+        workspace.discard_draft_armed = armed;
+        if clear {
+            workspace.pending.clear();
+        }
+        assert!(workspace.pending.is_empty());
+        assert!(!workspace.discard_draft_armed);
+    }
+
+    #[test]
+    fn status_severity_mapping_sets_icon_prefix_and_note_helpers() {
+        assert_eq!(StatusSeverity::Info.prefix(), "");
+        assert_eq!(StatusSeverity::Warning.prefix(), "Warning · ");
+        assert_eq!(StatusSeverity::Error.prefix(), "Error · ");
+        assert_eq!(StatusSeverity::Info.icon(), icons::Icon::Info);
+        assert_eq!(StatusSeverity::Warning.icon(), icons::Icon::Warning);
+        assert_eq!(StatusSeverity::Error.icon(), icons::Icon::Error);
+        let mut workspace = Workspace::from_path(egui::Context::default(), None, None, false);
+        workspace.note("ok".into());
+        assert_eq!(workspace.status_severity, StatusSeverity::Info);
+        assert_eq!(workspace.status, "ok");
+        workspace.warn("careful".into());
+        assert_eq!(workspace.status_severity, StatusSeverity::Warning);
+        assert_eq!(workspace.status, "careful");
+        workspace.fail("broke".into());
+        assert_eq!(workspace.status_severity, StatusSeverity::Error);
+        assert_eq!(workspace.status, "broke");
+    }
+
+    #[test]
+    fn request_update_check_is_reachable_from_about_result_path() {
+        // Cross-platform About trigger must call request_update_check (fixes Linux/Windows dead_code).
+        let mut workspace = Workspace::from_path(egui::Context::default(), None, None, false);
+        assert!(!workspace.update_feedback);
+        workspace.request_update_check();
+        assert!(workspace.update_feedback);
+        assert!(!workspace.update_pill_dismissed);
+        assert!(!workspace.updater.enabled());
     }
 }
