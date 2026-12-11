@@ -88,7 +88,7 @@ pub fn install(ctx: &egui::Context) {
         v.extreme_bg_color = p.input;
         v.text_edit_bg_color = Some(p.input);
         v.faint_bg_color = p.surface;
-        v.code_bg_color = p.input;
+        v.code.bg_color = p.input;
         v.weak_text_color = Some(p.muted);
         v.hyperlink_color = p.accent;
         v.error_fg_color = p.error;

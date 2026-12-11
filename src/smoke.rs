@@ -85,9 +85,9 @@ impl SmokeCapture {
             };
             ctx.request_screenshot(move |pixels| {
                 let result=(|| {
-                    let bytes:Vec<u8>=pixels.pixels.iter().flat_map(|p|p.to_array()).collect();
+                    let bytes:Vec<u8>=pixels.pixels().iter().flat_map(|p|p.to_array()).collect();
                     image::save_buffer(&path,&bytes,pixels.width() as u32,pixels.height() as u32,image::ColorType::Rgba8).map_err(|_|"PNG encoding failed".to_string())?;
-                    let receipt=serde_json::json!({"screen":screen,"dark_theme":dark,"pixels_per_point":pixels_per_point,"platform":std::env::consts::OS,"connection_screen_visible":visible,"credential_storage_available":credentials_available,"frames":frames,"width":pixels.width(),"height":pixels.height(),"renderer":renderer,"distinct_colors":pixels.pixels.iter().map(|p|p.to_array()).collect::<std::collections::HashSet<_>>().len()});
+                    let receipt=serde_json::json!({"screen":screen,"dark_theme":dark,"pixels_per_point":pixels_per_point,"platform":std::env::consts::OS,"connection_screen_visible":visible,"credential_storage_available":credentials_available,"frames":frames,"width":pixels.width(),"height":pixels.height(),"renderer":renderer,"distinct_colors":pixels.pixels().iter().map(|p|p.to_array()).collect::<std::collections::HashSet<_>>().len()});
                     std::fs::write(path.with_extension("json"),serde_json::to_vec_pretty(&receipt).map_err(|_|"Receipt encoding failed".to_string())?).map_err(|_|"Receipt write failed".to_string())?;
                     Ok(())
                 })();
