@@ -184,7 +184,7 @@ pub fn tls_config(
     let verifier =
         crate::tls_observer::verifier(roots, slot.clone(), skip_hostname).map_err(str::to_owned)?;
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|_| "TLS configuration failed")?
