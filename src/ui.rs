@@ -123,6 +123,9 @@ pub struct Workspace {
     certificate_viewer: Option<certificate_view::Viewer>,
     tls_capture: Option<crate::tls_observer::Capture>,
     tls_panel_open: bool,
+    /// When connected, connection fields stay collapsed so the Directory tree
+    /// can use the full left-sidebar height. Expand to edit/save the profile.
+    connection_details_open: bool,
     tls_selected: usize,
     tls_pem_path: String,
     tls_pem_path_focused: bool,
@@ -303,6 +306,7 @@ impl Workspace {
             certificate_viewer: None,
             tls_capture: None,
             tls_panel_open: false,
+            connection_details_open: false,
             tls_selected: 0,
             tls_pem_path: String::new(),
             tls_pem_path_focused: false,
@@ -499,6 +503,7 @@ impl Workspace {
             Response::Connected(roots, capture) => {
                 self.tls_capture = Some(capture);
                 self.connected = true;
+                self.connection_details_open = false;
                 if self.base.trim().is_empty()
                     && let Some(first) = roots.first()
                 {
@@ -1009,79 +1014,83 @@ impl Workspace {
             self.connect();
         }
     }
-    fn profile_form(&mut self, ui: &mut egui::Ui) {
-        let compact = ui.ctx().content_rect().height() < 600.0;
-        let heading = ui.label(egui::RichText::new("Connection").size(16.0).strong());
-        self.connection_screen_visible = ui.is_rect_visible(heading.rect);
-        let mut choice = None;
+    fn connected_status_bar(&mut self, ui: &mut egui::Ui) {
+        let tls_label = if self.profile.tls_skip_hostname_verification {
+            "⚠ Hostname check skipped".to_owned()
+        } else {
+            icons::Icon::TlsVerified.text("TLS verified")
+        };
+        let identity = if self.profile.bind_dn.is_empty() {
+            "Anonymous"
+        } else {
+            self.profile.bind_dn.as_str()
+        };
+        let hover = format!(
+            "{}\n{}\nIdentity: {}",
+            self.profile.name, self.profile.endpoint, identity
+        );
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!self.connected && !self.busy, |ui| {
-                egui::ComboBox::from_id_salt("saved-servers")
-                    .width((ui.available_width() - 65.0).max(100.0))
-                    .selected_text(&self.profile.name)
-                    .show_ui(ui, |ui| {
-                        for p in &self.profiles {
-                            if ui
-                                .selectable_label(p.id == self.profile.id, &p.name)
-                                .clicked()
-                            {
-                                choice = Some(p.clone());
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Saved server profiles. Disconnect before switching.");
-                if ui
-                    .button("New")
-                    .on_hover_text("New server profile")
-                    .clicked()
+            ui.label(
+                egui::RichText::new(&self.profile.name)
+                    .strong()
+                    .color(theme::colors(ui).text),
+            )
+            .on_hover_text(&hover);
+            ui.label(
+                egui::RichText::new(tls_label)
+                    .color(theme::colors(ui).accent)
+                    .small(),
+            )
+            .on_hover_text(&hover);
+            self.security_lock(ui);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy).clicked()
                 {
-                    choice = Some(Profile::default());
+                    self.disconnect();
+                }
+                let toggle_label = if self.connection_details_open {
+                    "Hide connection"
+                } else {
+                    "Connection settings"
+                };
+                if ui
+                    .toggle_value(&mut self.connection_details_open, toggle_label)
+                    .on_hover_text(
+                        "Show or hide connection settings. The Directory tree uses the remaining sidebar height while this is collapsed.",
+                    )
+                    .changed()
+                    && self.connection_details_open
+                {
+                    self.reset_connection_scroll = true;
                 }
             });
         });
-        if let Some(p) = choice {
-            self.select_profile(p);
-        }
+        self.connection_screen_visible = true;
+    }
+    fn profile_form(&mut self, ui: &mut egui::Ui) {
+        let compact = ui.ctx().content_rect().height() < 600.0;
         if self.connected {
-            if compact {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(if self.profile.tls_skip_hostname_verification {
-                            "⚠ TLS hostname check skipped".to_owned()
-                        } else {
-                            icons::Icon::TlsVerified.text("TLS verified")
-                        })
-                        .color(theme::colors(ui).accent),
-                    )
-                    .on_hover_text(format!(
-                        "{}\nIdentity: {}",
-                        self.profile.endpoint,
-                        if self.profile.bind_dn.is_empty() {
-                            "Anonymous"
-                        } else {
-                            &self.profile.bind_dn
-                        }
-                    ));
-                    self.security_lock(ui);
-                    if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy)
-                        .clicked()
-                    {
-                        self.disconnect();
-                    }
-                });
-            } else {
+            self.connected_status_bar(ui);
+            if self.connection_details_open {
+                ui.add_space(4.0);
+                ui.small("Disconnect before switching profile or changing server identity.");
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(if self.profile.tls_skip_hostname_verification {
-                            "⚠ TLS hostname check skipped".to_owned()
-                        } else {
-                            icons::Icon::TlsVerified.text("TLS verified")
-                        })
-                        .color(theme::colors(ui).accent)
-                        .strong(),
-                    );
-                    self.security_lock(ui);
+                    ui.add_enabled_ui(false, |ui| {
+                        egui::ComboBox::from_id_salt("saved-servers-connected")
+                            .width((ui.available_width() - 65.0).max(100.0))
+                            .selected_text(&self.profile.name)
+                            .show_ui(ui, |ui| {
+                                for p in &self.profiles {
+                                    let _ =
+                                        ui.selectable_label(p.id == self.profile.id, &p.name);
+                                }
+                            })
+                            .response
+                            .on_hover_text("Saved server profiles. Disconnect before switching.");
+                        let _ = ui
+                            .button("New")
+                            .on_hover_text("Disconnect before creating a new profile");
+                    });
                 });
                 ui.add(
                     egui::Label::new(egui::RichText::new(&self.profile.endpoint).monospace())
@@ -1091,16 +1100,10 @@ impl Workspace {
                 let identity = if self.profile.bind_dn.is_empty() {
                     "Anonymous"
                 } else {
-                    &self.profile.bind_dn
+                    self.profile.bind_dn.as_str()
                 };
                 ui.add(egui::Label::new(identity).truncate())
                     .on_hover_text(identity);
-                if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy).clicked() {
-                    self.disconnect();
-                }
-            }
-            let settings = ui.collapsing("Connection settings", |ui| {
-                ui.small("Disconnect before changing server or identity.");
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt("connection-settings")
                     .max_height(210.0);
@@ -1108,28 +1111,52 @@ impl Workspace {
                     area = area.vertical_scroll_offset(0.0);
                 }
                 area.show(ui, |ui| self.connection_fields(ui));
-                if self.has_unsaved_profile_edits() {
-                    ui.small("Unsaved profile edits — click Save profile to keep changes across restarts.");
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Save profile"))
-                    .clicked()
-                {
-                    self.save_profile();
-                }
-            });
-            if settings.body_returned.is_none() {
-                if self.has_unsaved_profile_edits() {
-                    ui.small("Unsaved profile edits — click Save profile to keep changes across restarts.");
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Save profile"))
-                    .clicked()
-                {
-                    self.save_profile();
-                }
+                self.reset_connection_scroll = false;
+            }
+            if self.has_unsaved_profile_edits() {
+                ui.small(
+                    "Unsaved profile edits — click Save profile to keep changes across restarts.",
+                );
+            }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Save profile"))
+                .clicked()
+            {
+                self.save_profile();
             }
         } else {
+            let heading = ui.label(egui::RichText::new("Connection").size(16.0).strong());
+            self.connection_screen_visible = ui.is_rect_visible(heading.rect);
+            let mut choice = None;
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    egui::ComboBox::from_id_salt("saved-servers")
+                        .width((ui.available_width() - 65.0).max(100.0))
+                        .selected_text(&self.profile.name)
+                        .show_ui(ui, |ui| {
+                            for p in &self.profiles {
+                                if ui
+                                    .selectable_label(p.id == self.profile.id, &p.name)
+                                    .clicked()
+                                {
+                                    choice = Some(p.clone());
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("Saved server profiles.");
+                    if ui
+                        .button("New")
+                        .on_hover_text("New server profile")
+                        .clicked()
+                    {
+                        choice = Some(Profile::default());
+                    }
+                });
+            });
+            if let Some(p) = choice {
+                self.select_profile(p);
+            }
             if self
                 .tls_capture
                 .as_ref()
@@ -1222,11 +1249,15 @@ impl Workspace {
         let rows = tree_rows(&self.roots, &self.pages);
         let mut action = None;
         let mut touched = vec![];
+        let tree_height = (ui.available_height() - 4.0).max(80.0);
         ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = 24.0;
             ui.spacing_mut().button_padding.y = 2.0;
             ui.spacing_mut().item_spacing.y = 2.0;
-            let mut scroll = egui::ScrollArea::both().id_salt("tree-scroll");
+            let mut scroll = egui::ScrollArea::both()
+                .id_salt("tree-scroll")
+                .max_height(tree_height)
+                .auto_shrink([false, false]);
             if let Some(index) = self.tree_focus_requested {
                 scroll = scroll.vertical_scroll_offset(index as f32 * 26.0);
             }
@@ -3933,6 +3964,21 @@ mod tests {
         assert!(!w.busy, "worker did not complete in time");
     }
     #[test]
+    fn connect_collapses_connection_details_for_directory_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workspace(dir.path().join("profiles.json"));
+        w.connection_details_open = true;
+        w.accept_response(
+            0,
+            Response::Connected(vec!["dc=example,dc=org".into()], Default::default()),
+        );
+        assert!(w.connected);
+        assert!(
+            !w.connection_details_open,
+            "connecting must collapse connection details so the Directory tree can use the sidebar"
+        );
+    }
+    #[test]
     fn saved_password_indicator_forget_delete_and_connected_save_profile() {
         crate::profiles::credential_status().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -3982,8 +4028,10 @@ mod tests {
         assert!(painted.contains("Forget saved password"));
         assert!(painted.contains("Password (saved password will be used)"));
         assert!(painted.contains("Delete profile"));
-        // While connected, Save profile remains visible even when Connection settings is collapsed.
+        // While connected with details collapsed, Save profile stays reachable and the
+        // Connection heading / full form stay out of the way of the Directory tree.
         w.connected = true;
+        w.connection_details_open = false;
         for _ in 0..2 {
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -4007,7 +4055,24 @@ mod tests {
             painted.contains("Save profile"),
             "Save profile must remain visible while connected"
         );
+        assert!(
+            painted.contains("TLS verified") || painted.contains("Hostname check skipped"),
+            "compact connected bar must show TLS status"
+        );
+        assert!(
+            painted.contains("Connection settings"),
+            "compact bar must offer a Connection settings expand toggle"
+        );
+        assert!(
+            painted.contains("Directory"),
+            "Directory heading must remain visible while connected"
+        );
+        assert!(
+            !painted.contains("Connection refused"),
+            "full connection form heading path must stay collapsed while connected"
+        );
         w.connected = false;
+        w.connection_details_open = false;
         // Forget saved password deletes the keychain entry and clears password_saved on disk.
         w.forget_password();
         wait_for_worker(&mut w);
