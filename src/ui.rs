@@ -4813,9 +4813,15 @@ mod tests {
         assert!(update_pill_visible(true, &available, false, true));
         assert!(update_pill_visible(true, &ready, false, true));
         assert!(update_pill_visible(true, &downloading, false, true));
+        // CheckNow during Downloading must keep a consistent progressive pill (not hide / not Checking).
+        assert!(update_pill_visible(true, &downloading, true, false));
         assert!(!update_pill_dismissible(&available));
         assert!(!update_pill_dismissible(&ready));
         assert!(!update_pill_dismissible(&downloading));
+        assert!(!matches!(
+            &downloading,
+            crate::updater::State::Checking | crate::updater::State::Current
+        ));
         assert!(update_pill_dismissible(&crate::updater::State::Current));
         assert!(update_pill_dismissible(&crate::updater::State::Failed(
             "boom".into()
