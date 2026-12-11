@@ -430,6 +430,10 @@ fn trusted_redirect_url(url: &url::Url) -> bool {
 }
 
 fn platform_archive(tag: &str) -> Option<String> {
+    // Release assets are named dirlark-<semver>-<target>, without a leading 'v'.
+    // GitHub tag_name often includes 'v' (v0.1.0-alpha.7); keep that 'v' only for
+    // /releases/download/<tag>/<asset> URL checks via trusted_release_asset.
+    let version = tag.strip_prefix('v').unwrap_or(tag);
     let target = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "aarch64-apple-darwin.zip"
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
@@ -439,7 +443,7 @@ fn platform_archive(tag: &str) -> Option<String> {
     } else {
         return None;
     };
-    Some(format!("dirlark-{tag}-{target}"))
+    Some(format!("dirlark-{version}-{target}"))
 }
 
 async fn read_bounded(response: reqwest::Response, cap: usize) -> Result<Vec<u8>, ()> {
@@ -817,6 +821,58 @@ mod tests {
         ] {
             assert!(trusted_release_asset(url, tag, asset).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn platform_archive_strips_leading_v_from_asset_name() {
+        let Some(from_v_tag) = platform_archive("v0.1.0-alpha.7") else {
+            // Unsupported host triples skip packaging; nothing to assert.
+            return;
+        };
+        let from_plain = platform_archive("0.1.0-alpha.7").expect("same target as v-prefixed tag");
+        assert_eq!(from_v_tag, from_plain);
+        assert!(
+            from_v_tag.starts_with("dirlark-0.1.0-alpha.7-"),
+            "asset must use semver without leading v: {from_v_tag}"
+        );
+        assert!(
+            !from_v_tag.starts_with("dirlark-v"),
+            "asset must not keep tag v-prefix: {from_v_tag}"
+        );
+        assert!(
+            !from_v_tag.contains("dirlark-v0.1.0-alpha.7"),
+            "regression: v leaked into asset name: {from_v_tag}"
+        );
+    }
+
+    #[test]
+    fn trusted_release_asset_keeps_v_in_download_tag_with_unprefixed_archive() {
+        let Some(asset) = platform_archive("v0.1.0-alpha.7") else {
+            return;
+        };
+        let tag = "v0.1.0-alpha.7";
+        let url = format!("https://github.com/romeroj1/dirlark/releases/download/{tag}/{asset}");
+        assert!(
+            trusted_release_asset(&url, tag, &asset).is_ok(),
+            "URL tag keeps v; asset name does not: {url}"
+        );
+        // Mismatch: a v-prefixed asset name must not validate against the real URL/asset.
+        let wrong_asset = if asset.contains("apple-darwin") {
+            "dirlark-v0.1.0-alpha.7-aarch64-apple-darwin.zip"
+        } else if asset.contains("windows") {
+            "dirlark-v0.1.0-alpha.7-x86_64-pc-windows-msvc.zip"
+        } else {
+            "dirlark-v0.1.0-alpha.7-x86_64-unknown-linux-gnu.tar.gz"
+        };
+        assert_ne!(asset, wrong_asset);
+        assert!(trusted_release_asset(&url, tag, wrong_asset).is_err());
+        let wrong_url =
+            format!("https://github.com/romeroj1/dirlark/releases/download/{tag}/{wrong_asset}");
+        assert!(trusted_release_asset(&wrong_url, tag, &asset).is_err());
+        // Tag without v in the URL path must not match a v-prefixed tag argument.
+        let unprefixed_tag_url =
+            format!("https://github.com/romeroj1/dirlark/releases/download/0.1.0-alpha.7/{asset}");
+        assert!(trusted_release_asset(&unprefixed_tag_url, tag, &asset).is_err());
     }
 
     #[test]
