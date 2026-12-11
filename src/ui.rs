@@ -1081,8 +1081,7 @@ impl Workspace {
                             .selected_text(&self.profile.name)
                             .show_ui(ui, |ui| {
                                 for p in &self.profiles {
-                                    let _ =
-                                        ui.selectable_label(p.id == self.profile.id, &p.name);
+                                    let _ = ui.selectable_label(p.id == self.profile.id, &p.name);
                                 }
                             })
                             .response
