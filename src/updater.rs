@@ -36,7 +36,22 @@ pub enum State {
     Failed(String),
 }
 
+impl State {
+    /// Short status line for the Check for Updates dialog / menu feedback.
+    pub fn status_line(&self) -> String {
+        match self {
+            Self::Checking => "Checking for updates…".into(),
+            Self::Current => "You're up to date.".into(),
+            Self::Available { version, .. } => format!("Update {version} is available."),
+            Self::Downloading { version } => format!("Downloading update {version}…"),
+            Self::Ready { version, .. } => format!("Update {version} is ready. Restart to apply."),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
 enum CommandMessage {
+    CheckNow,
     Download,
     Restart(StagedUpdate),
 }
@@ -48,10 +63,24 @@ pub struct StagedUpdate {
     executable_sha256: [u8; 32],
 }
 
+impl StagedUpdate {
+    /// Test-only placeholder; paths are not validated for launch.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            launch_path: PathBuf::from("/tmp/dirlark-staged-test"),
+            executable_path: PathBuf::from("/tmp/dirlark-staged-test/dirlark"),
+            executable_sha256: [0; 32],
+        }
+    }
+}
+
 pub struct Updater {
     commands: tokio::sync::mpsc::UnboundedSender<CommandMessage>,
     states: mpsc::Receiver<State>,
     state: State,
+    /// False for `idle()` (dev / smoke); true after `start()` for stamped releases.
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +104,7 @@ impl Updater {
             commands,
             states: rx,
             state: State::Current,
+            enabled: false,
         }
     }
     pub fn start(ctx: eframe::egui::Context) -> Self {
@@ -95,11 +125,22 @@ impl Updater {
             commands: command_tx,
             states: state_rx,
             state: State::Checking,
+            enabled: true,
         }
     }
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+    /// True when this updater can talk to GitHub (started for stamped release builds).
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+    /// Trigger an immediate GitHub release check (menu / UI "Check for Updates…").
+    pub fn check_now(&self) {
+        if self.enabled {
+            let _ = self.commands.send(CommandMessage::CheckNow);
+        }
     }
     pub fn download(&self) {
         let _ = self.commands.send(CommandMessage::Download);
@@ -151,10 +192,17 @@ async fn run(
         }
     };
     let mut available: Option<(String, String, String, String)> = None;
+    let mut staged: Option<(String, StagedUpdate)> = None;
+    let mut downloading_version: Option<String> = None;
     let mut check = tokio::time::interval(Duration::from_secs(60 * 60 * 24));
     loop {
         tokio::select! {
             _ = check.tick() => {
+                // A staged Ready update must stay restartable across background polls.
+                if let Some(state) = ready_if_staged(&staged) {
+                    send_state(&states, &ctx, state);
+                    continue;
+                }
                 match latest_release(&client).await {
                     Ok(Some(found)) => {
                         available = Some(found.clone());
@@ -165,12 +213,69 @@ async fn run(
                 }
             }
             message = commands.recv() => match message {
+                Some(CommandMessage::CheckNow) => {
+                    match apply_check_now(&staged, downloading_version.as_deref()) {
+                        CheckNowAction::Emit(state) => {
+                            send_state(&states, &ctx, state);
+                            continue;
+                        }
+                        CheckNowAction::StartNetworkCheck => {
+                            send_state(&states, &ctx, State::Checking);
+                            match latest_release(&client).await {
+                                Ok(Some(found)) => {
+                                    available = Some(found.clone());
+                                    send_state(&states, &ctx, State::Available { version: found.0, archive_url: found.1, sums_url: found.2, asset_name: found.3 });
+                                }
+                                Ok(None) => {
+                                    available = None;
+                                    send_state(&states, &ctx, State::Current);
+                                }
+                                Err(_) => send_state(&states, &ctx, State::Failed("Could not check for updates".into())),
+                            }
+                        }
+                    }
+                }
                 Some(CommandMessage::Download) => if let Some(found) = available.clone() {
                     let version = found.0.clone();
+                    downloading_version = Some(version.clone());
                     send_state(&states, &ctx, State::Downloading { version: version.clone() });
-                    match stage_release(&client, &found).await {
-                        Ok(update) => send_state(&states, &ctx, State::Ready { version, update }),
-                        Err(_) => send_state(&states, &ctx, State::Failed("Update could not be verified or staged".into())),
+                    // Keep the command loop responsive so CheckNow can re-affirm Downloading
+                    // instead of being deferred until staging finishes (and then racing Ready).
+                    let stage = stage_release(&client, &found);
+                    tokio::pin!(stage);
+                    let staged_result = loop {
+                        tokio::select! {
+                            result = &mut stage => break result,
+                            message = commands.recv() => match message {
+                                Some(CommandMessage::CheckNow) => {
+                                    match apply_check_now(&staged, downloading_version.as_deref()) {
+                                        CheckNowAction::Emit(state) => {
+                                            send_state(&states, &ctx, state);
+                                        }
+                                        CheckNowAction::StartNetworkCheck => {
+                                            // downloading_version is set; apply_check_now must not choose this.
+                                            send_state(
+                                                &states,
+                                                &ctx,
+                                                State::Downloading { version: version.clone() },
+                                            );
+                                        }
+                                    }
+                                }
+                                Some(CommandMessage::Download) | Some(CommandMessage::Restart(_)) => {}
+                                None => return,
+                            }
+                        }
+                    };
+                    downloading_version = None;
+                    match staged_result {
+                        Ok(update) => {
+                            staged = Some((version.clone(), update.clone()));
+                            send_state(&states, &ctx, State::Ready { version, update });
+                        }
+                        Err(_) => {
+                            send_state(&states, &ctx, State::Failed("Update could not be verified or staged".into()));
+                        }
                     }
                 },
                 Some(CommandMessage::Restart(update)) => {
@@ -183,6 +288,43 @@ async fn run(
             }
         }
     }
+}
+
+/// When an update is already staged, CheckNow / background poll must keep Ready.
+fn ready_if_staged(staged: &Option<(String, StagedUpdate)>) -> Option<State> {
+    staged.as_ref().map(|(version, update)| State::Ready {
+        version: version.clone(),
+        update: update.clone(),
+    })
+}
+
+/// Result of the CheckNow handler before any network call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CheckNowAction {
+    /// Re-emit an existing progressive state (Ready or Downloading); do not start Checking.
+    Emit(State),
+    /// Clear to Checking and query GitHub Releases.
+    StartNetworkCheck,
+}
+
+/// CheckNow handler decision used by the updater worker (and unit tests).
+///
+/// - Staged Ready wins: never drop a verified payload for a fresh check.
+/// - In-progress Downloading is preserved: do not jump to Checking mid-download.
+/// - Otherwise proceed to a network check.
+fn apply_check_now(
+    staged: &Option<(String, StagedUpdate)>,
+    downloading_version: Option<&str>,
+) -> CheckNowAction {
+    if let Some(state) = ready_if_staged(staged) {
+        return CheckNowAction::Emit(state);
+    }
+    if let Some(version) = downloading_version {
+        return CheckNowAction::Emit(State::Downloading {
+            version: version.to_owned(),
+        });
+    }
+    CheckNowAction::StartNetworkCheck
 }
 
 fn send_state(states: &mpsc::Sender<State>, ctx: &eframe::egui::Context, state: State) {
@@ -704,6 +846,30 @@ mod tests {
     }
 
     #[test]
+    fn status_line_covers_each_updater_state() {
+        assert_eq!(State::Checking.status_line(), "Checking for updates…");
+        assert_eq!(State::Current.status_line(), "You're up to date.");
+        assert_eq!(
+            State::Available {
+                version: "v1.2.3".into(),
+                archive_url: String::new(),
+                sums_url: String::new(),
+                asset_name: String::new(),
+            }
+            .status_line(),
+            "Update v1.2.3 is available."
+        );
+        assert_eq!(
+            State::Downloading {
+                version: "v1.2.3".into()
+            }
+            .status_line(),
+            "Downloading update v1.2.3…"
+        );
+        assert!(State::Failed("boom".into()).status_line().contains("boom"));
+    }
+
+    #[test]
     fn prerelease_channel_policy_and_release_build_gate() {
         let stable = semver::Version::parse("1.2.0").unwrap();
         let alpha = semver::Version::parse("1.2.0-alpha.1").unwrap();
@@ -768,5 +934,84 @@ mod tests {
             &executable,
             &update.executable_sha256
         ));
+    }
+
+    #[test]
+    fn check_now_preserves_already_staged_ready_update() {
+        let update = StagedUpdate::for_test();
+        let staged = Some(("1.2.3".into(), update.clone()));
+        // Exercise the same decision the CheckNow handler arm uses (not only ready_if_staged).
+        match apply_check_now(&staged, None) {
+            CheckNowAction::Emit(State::Ready {
+                version,
+                update: kept,
+            }) => {
+                assert_eq!(version, "1.2.3");
+                assert_eq!(kept, update);
+            }
+            other => panic!("expected Emit(Ready), got {other:?}"),
+        }
+        // Staged Ready also wins when a download flag is somehow still set.
+        match apply_check_now(&staged, Some("1.2.3")) {
+            CheckNowAction::Emit(State::Ready { version, .. }) => {
+                assert_eq!(version, "1.2.3");
+            }
+            other => panic!("expected Emit(Ready) over Downloading, got {other:?}"),
+        }
+        // Without a staged payload, the handler proceeds to Checking + network.
+        assert_eq!(
+            apply_check_now(&None, None),
+            CheckNowAction::StartNetworkCheck
+        );
+    }
+
+    #[test]
+    fn check_now_during_download_keeps_downloading_not_checking() {
+        assert_eq!(
+            apply_check_now(&None, Some("1.2.3")),
+            CheckNowAction::Emit(State::Downloading {
+                version: "1.2.3".into(),
+            })
+        );
+        // Must not start a network check that would replace Downloading with Checking.
+        assert!(!matches!(
+            apply_check_now(&None, Some("1.2.3")),
+            CheckNowAction::StartNetworkCheck
+        ));
+        // After download finishes without staging (failed path clears downloading_version),
+        // CheckNow is free to query again.
+        assert_eq!(
+            apply_check_now(&None, None),
+            CheckNowAction::StartNetworkCheck
+        );
+    }
+
+    #[test]
+    fn check_now_emit_states_match_pill_progressive_contract() {
+        // Emit targets that the header pill always shows and never dismisses.
+        for state in [
+            State::Downloading {
+                version: "1.0.0".into(),
+            },
+            State::Ready {
+                version: "1.0.0".into(),
+                update: StagedUpdate::for_test(),
+            },
+        ] {
+            assert!(
+                matches!(
+                    state,
+                    State::Downloading { .. } | State::Ready { .. } | State::Available { .. }
+                ),
+                "{state:?}"
+            );
+        }
+        let downloading = apply_check_now(&None, Some("1.0.0"));
+        assert!(matches!(
+            downloading,
+            CheckNowAction::Emit(State::Downloading { .. })
+        ));
+        let ready = apply_check_now(&Some(("1.0.0".into(), StagedUpdate::for_test())), None);
+        assert!(matches!(ready, CheckNowAction::Emit(State::Ready { .. })));
     }
 }

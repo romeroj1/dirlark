@@ -46,14 +46,50 @@ enum SecurityTone {
     Verified,
     Expiring,
     Failed,
+    /// Hostname matching was explicitly skipped; chain/validity checks still apply.
+    HostnameSkipped,
 }
-fn security_tone(failed: bool, seconds_left: Option<i64>) -> SecurityTone {
+fn security_tone(failed: bool, seconds_left: Option<i64>, hostname_skipped: bool) -> SecurityTone {
     if failed {
         SecurityTone::Failed
+    } else if hostname_skipped {
+        SecurityTone::HostnameSkipped
     } else if seconds_left.is_some_and(|seconds| seconds < 30 * 86_400) {
         SecurityTone::Expiring
     } else {
         SecurityTone::Verified
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum StatusSeverity {
+    #[default]
+    Info,
+    Warning,
+    Error,
+}
+impl StatusSeverity {
+    fn color(self, ui: &egui::Ui) -> egui::Color32 {
+        let p = theme::colors(ui);
+        match self {
+            Self::Info => p.text,
+            Self::Warning => p.warning,
+            Self::Error => p.error,
+        }
+    }
+    fn icon(self) -> icons::Icon {
+        match self {
+            Self::Info => icons::Icon::Info,
+            Self::Warning => icons::Icon::Warning,
+            Self::Error => icons::Icon::Error,
+        }
+    }
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Info => "",
+            Self::Warning => "Warning · ",
+            Self::Error => "Error · ",
+        }
     }
 }
 fn current_certificate_failure(
@@ -98,6 +134,12 @@ pub struct Workspace {
     connected: bool,
     appearance: egui::ThemePreference,
     about_open: bool,
+    /// Show updater feedback in the header pill (menu check or in-pill retry).
+    update_feedback: bool,
+    /// User dismissed the quiet "up to date" / disabled pill until the next check.
+    update_pill_dismissed: bool,
+    /// Two-step confirm for discarding a pending write draft.
+    discard_draft_armed: bool,
     include_credentials: bool,
     profiles: Vec<Profile>,
     profile: Profile,
@@ -153,6 +195,7 @@ pub struct Workspace {
     schema: Vec<Entry>,
     schema_filter: String,
     status: String,
+    status_severity: StatusSeverity,
     logs: VecDeque<String>,
     smoke: Option<crate::smoke::SmokeCapture>,
     connection_screen_visible: bool,
@@ -181,6 +224,10 @@ impl Workspace {
         let mut app = Self::from_path(cc.egui_ctx.clone(), path, None, smoke);
         if !smoke && crate::updater::release_build_enabled() {
             app.updater = crate::updater::Updater::start(cc.egui_ctx.clone());
+        }
+        #[cfg(target_os = "macos")]
+        if !smoke {
+            crate::macos_app_menu::install();
         }
         if cfg!(target_os = "linux") {
             app.send(Request::CredentialStatus);
@@ -264,6 +311,11 @@ impl Workspace {
         let profile = profiles.first().cloned().unwrap_or_default();
         let remember = !profile.bind_dn.is_empty() && profile.password_saved;
         let mut logs = VecDeque::new();
+        let status_severity = if locked_notice.is_some() {
+            StatusSeverity::Warning
+        } else {
+            StatusSeverity::Info
+        };
         let status = if let Some(msg) = &locked_notice {
             logs.push_back(msg.clone());
             msg.clone()
@@ -280,6 +332,9 @@ impl Workspace {
             connected: false,
             appearance,
             about_open: false,
+            update_feedback: false,
+            update_pill_dismissed: false,
+            discard_draft_armed: false,
             include_credentials: false,
             profiles,
             base: profile.base_dn.clone(),
@@ -333,6 +388,7 @@ impl Workspace {
             schema: vec![],
             schema_filter: String::new(),
             status,
+            status_severity,
             logs,
             smoke: smoke.then(crate::smoke::SmokeCapture::new),
             connection_screen_visible: false,
@@ -342,6 +398,16 @@ impl Workspace {
         }
     }
     fn note(&mut self, message: String) {
+        self.note_sev(StatusSeverity::Info, message);
+    }
+    fn warn(&mut self, message: String) {
+        self.note_sev(StatusSeverity::Warning, message);
+    }
+    fn fail(&mut self, message: String) {
+        self.note_sev(StatusSeverity::Error, message);
+    }
+    fn note_sev(&mut self, severity: StatusSeverity, message: String) {
+        self.status_severity = severity;
         self.status = message.clone();
         self.logs.push_back(message);
         while self.logs.len() > 100 {
@@ -351,22 +417,22 @@ impl Workspace {
     fn send(&mut self, request: Request) {
         #[cfg(debug_assertions)]
         if self.evidence_readonly {
-            self.note("Read-only visual fixture: no operations dispatched".into());
+            self.warn("Read-only visual fixture: no operations dispatched".into());
             return;
         }
         if let Request::Apply { changes, .. } = &request
             && changes.iter().any(|c| matches!(c, Change::Delete(_)))
             && !self.destructive_confirmed
         {
-            self.note("Explicitly confirm entry deletion before applying".into());
+            self.fail("Explicitly confirm entry deletion before applying".into());
             return;
         }
         if matches!(request, Request::Read(_)) && !self.pending.is_empty() {
-            self.note("Discard the write preview before opening another entry".into());
+            self.warn("Discard the write preview before opening another entry".into());
             return;
         }
         if self.busy {
-            self.note("Wait for the current operation".into());
+            self.warn("Wait for the current operation".into());
             return;
         }
         let reading = if let Request::Read(dn) = &request {
@@ -379,7 +445,7 @@ impl Workspace {
                 self.busy = true;
                 self.pending_read = reading;
             }
-            Err(_) => self.note("Background worker unavailable or queue full".into()),
+            Err(_) => self.fail("Background worker unavailable or queue full".into()),
         }
     }
     fn cancel_page(&mut self) {
@@ -389,7 +455,7 @@ impl Workspace {
             self.pages.remove(&key);
             self.generation += 1;
             self.busy = false;
-            self.note("Search cancelled; restart the query to continue".into());
+            self.warn("Search cancelled; restart the query to continue".into());
         }
     }
     fn page_request(
@@ -464,6 +530,7 @@ impl Workspace {
         self.include_credentials = false;
         self.preview = false;
         self.destructive_confirmed = false;
+        self.discard_draft_armed = false;
         self.connected = false;
         self.tls_capture = None;
         self.tls_panel_open = false;
@@ -496,7 +563,7 @@ impl Workspace {
             Response::CredentialStatus(status) => {
                 if let Err(message) = &status {
                     self.remember = false;
-                    self.note(message.clone());
+                    self.warn(message.clone());
                 }
                 self.credential_storage = status;
             }
@@ -538,13 +605,19 @@ impl Workspace {
                     }
                 }
                 self.connecting_saves_or_uses_keychain = false;
-                self.note("Connected · TLS certificate and hostname verified".into());
+                if self.profile.tls_skip_hostname_verification {
+                    self.warn(
+                        "Connected · TLS certificate verified; hostname check skipped".into(),
+                    );
+                } else {
+                    self.note("Connected · TLS certificate and hostname verified".into());
+                }
             }
             Response::ConnectFailed(message, capture) => {
                 self.connecting_saves_or_uses_keychain = false;
                 self.tls_panel_open = capture.failure.is_some();
                 self.tls_capture = Some(capture);
-                self.note(message);
+                self.fail(message);
             }
             Response::Disconnected => {
                 self.clear_data();
@@ -561,8 +634,10 @@ impl Workspace {
                     .extend(self.pages.insert(key.clone(), query, size, *page, reset));
                 let cached_rows = self.pages.entries(&key).len();
                 let evicted = self.pages.get(&key).is_some_and(|q| q.evicted);
-                self.note(warning.unwrap_or_else(|| {
-                    if has_more {
+                if let Some(warning) = warning {
+                    self.warn(warning);
+                } else {
+                    self.note(if has_more {
                         format!(
                             "Fetched {count} rows ({cached_rows} cached) · {mode:?}{}{}",
                             total
@@ -586,8 +661,8 @@ impl Workspace {
                                 ""
                             }
                         )
-                    }
-                }));
+                    });
+                }
             }
             Response::Read(entry) => {
                 self.pending_read = None;
@@ -695,7 +770,7 @@ impl Workspace {
                         format!("{message}. Continuation closed; restart to continue"),
                     );
                 }
-                self.note(message);
+                self.fail(message);
             }
         }
     }
@@ -722,7 +797,7 @@ impl Workspace {
                 crate::profiles::SavedCredentialState::LockedOrDenied(msg) => {
                     profile.password_saved = true;
                     self.credential_locked_notice = Some(msg.to_string());
-                    self.note(msg.into());
+                    self.warn(msg.into());
                 }
                 crate::profiles::SavedCredentialState::StoreUnavailable(_) => {}
             }
@@ -761,7 +836,7 @@ impl Workspace {
         if self.profile.bind_dn.trim().is_empty()
             && (!self.password.is_empty() || self.remember || self.profile.password_saved)
         {
-            self.note(crate::directory::BLANK_BIND_DN_WITH_PASSWORD.into());
+            self.fail(crate::directory::BLANK_BIND_DN_WITH_PASSWORD.into());
             return;
         }
         self.generation += 1;
@@ -789,7 +864,7 @@ impl Workspace {
     }
     fn save_profile(&mut self) {
         if let Err(e) = self.profile.validate() {
-            self.note(e);
+            self.fail(e);
         } else if let Some(path) = self.path.clone() {
             if self.smoke.is_none() {
                 if self.profile.bind_dn.is_empty() {
@@ -817,7 +892,7 @@ impl Workspace {
             ));
             self.profiles = profiles;
         } else {
-            self.note("Profile file unavailable; original data is preserved".into());
+            self.fail("Profile file unavailable; original data is preserved".into());
         }
     }
     fn forget_password(&mut self) {
@@ -1015,10 +1090,19 @@ impl Workspace {
         }
     }
     fn connected_status_bar(&mut self, ui: &mut egui::Ui) {
-        let tls_label = if self.profile.tls_skip_hostname_verification {
-            "⚠ Hostname check skipped".to_owned()
+        let hostname_skipped = self.profile.tls_skip_hostname_verification;
+        let (tls_icon, tls_label, tls_color) = if hostname_skipped {
+            (
+                icons::Icon::Warning,
+                "Hostname check skipped",
+                theme::colors(ui).warning,
+            )
         } else {
-            icons::Icon::TlsVerified.text("TLS verified")
+            (
+                icons::Icon::TlsVerified,
+                "TLS verified",
+                theme::colors(ui).accent,
+            )
         };
         let identity = if self.profile.bind_dn.is_empty() {
             "Anonymous"
@@ -1037,32 +1121,36 @@ impl Workspace {
             )
             .on_hover_text(&hover);
             ui.label(
-                egui::RichText::new(tls_label)
-                    .color(theme::colors(ui).accent)
+                egui::RichText::new(tls_icon.text(tls_label))
+                    .color(tls_color)
                     .small(),
             )
             .on_hover_text(&hover);
             self.security_lock(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy).clicked()
-                {
-                    self.disconnect();
-                }
-                let toggle_label = if self.connection_details_open {
-                    "Hide connection"
-                } else {
-                    "Connection settings"
-                };
-                if ui
-                    .toggle_value(&mut self.connection_details_open, toggle_label)
-                    .on_hover_text(
-                        "Show or hide connection settings. The Directory tree uses the remaining sidebar height while this is collapsed.",
-                    )
-                    .changed()
-                    && self.connection_details_open
-                {
-                    self.reset_connection_scroll = true;
-                }
+                // Group connection controls together (Disconnect + settings).
+                ui.horizontal(|ui| {
+                    if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy)
+                        .clicked()
+                    {
+                        self.disconnect();
+                    }
+                    let toggle_label = if self.connection_details_open {
+                        "Hide connection"
+                    } else {
+                        "Connection settings"
+                    };
+                    if ui
+                        .toggle_value(&mut self.connection_details_open, toggle_label)
+                        .on_hover_text(
+                            "Show or hide connection settings. The Directory tree uses the remaining sidebar height while this is collapsed.",
+                        )
+                        .changed()
+                        && self.connection_details_open
+                    {
+                        self.reset_connection_scroll = true;
+                    }
+                });
             });
         });
         self.connection_screen_visible = true;
@@ -1103,9 +1191,11 @@ impl Workspace {
                 };
                 ui.add(egui::Label::new(identity).truncate())
                     .on_hover_text(identity);
+                // Size expanded settings from remaining sidebar height (min 120, soft 420).
+                let settings_height = (ui.available_height() - 48.0).clamp(120.0, 420.0);
                 let mut area = egui::ScrollArea::vertical()
                     .id_salt("connection-settings")
-                    .max_height(210.0);
+                    .max_height(settings_height);
                 if self.reset_connection_scroll {
                     area = area.vertical_scroll_offset(0.0);
                 }
@@ -1439,6 +1529,7 @@ impl Workspace {
             .and_then(|c| c.chain.first())
             .and_then(|der| crate::certificates::seconds_until_expiry(der, now));
         let days = seconds.map(|seconds| (seconds / 86_400).max(0));
+        let hostname_skipped = self.profile.tls_skip_hostname_verification;
         let label = if let Some(reason) =
             failure.filter(|_| capture.is_some_and(|capture| capture.failure.is_some()))
         {
@@ -1447,17 +1538,24 @@ impl Workspace {
             format!("Certificate {}", reason.to_ascii_lowercase())
         } else if let Some(days) = days.filter(|d| *d < 30) {
             format!("Connected · expires in {days} days")
+        } else if hostname_skipped {
+            "Connected · hostname not checked".into()
         } else {
             "Connected · TLS verified".into()
         };
-        let tone = security_tone(failure.is_some(), seconds);
+        let tone = security_tone(failure.is_some(), seconds, hostname_skipped);
         let color = match tone {
             SecurityTone::Failed => theme::colors(ui).error,
-            SecurityTone::Expiring => theme::colors(ui).warning,
+            SecurityTone::Expiring | SecurityTone::HostnameSkipped => theme::colors(ui).warning,
             SecurityTone::Verified => theme::colors(ui).accent,
         };
+        let icon = match tone {
+            SecurityTone::Failed => icons::Icon::Error,
+            SecurityTone::Expiring | SecurityTone::HostnameSkipped => icons::Icon::Warning,
+            SecurityTone::Verified => icons::Icon::TlsVerified,
+        };
         if ui
-            .button(egui::RichText::new(format!("🔒 {label}")).color(color))
+            .button(egui::RichText::new(icon.text(&label)).color(color))
             .on_hover_text("Connection security details")
             .clicked()
         {
@@ -1478,30 +1576,48 @@ impl Workspace {
         let now = x509_parser::time::ASN1Time::now().timestamp();
         let failure = current_certificate_failure(&capture, now);
         let mut open = true;
+        let hostname_skipped = self.profile.tls_skip_hostname_verification;
         egui::Window::new("Connection security").open(&mut open).default_width(470.0).resizable(true).show(ctx, |ui| {
             egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 120.0).max(220.0)).show(ui, |ui| {
+            let p = theme::colors(ui);
             if let Some(reason) = failure.filter(|_| capture.failure.is_some()) {
-                ui.colored_label(theme::colors(ui).error, format!("Connection refused · {reason}"));
+                ui.label(egui::RichText::new(icons::Icon::Error.text(&format!("Connection refused · {reason}"))).strong().color(p.error));
             } else if let Some(reason) = failure {
-                ui.colored_label(theme::colors(ui).error, format!("Certificate {}", reason.to_ascii_lowercase()));
+                ui.label(egui::RichText::new(icons::Icon::Error.text(&format!("Certificate {}", reason.to_ascii_lowercase()))).strong().color(p.error));
             } else if capture.chain.is_empty() {
-                ui.heading("No TLS certificate captured");
+                ui.label(egui::RichText::new("No TLS certificate captured").size(16.0).strong());
             } else {
                 let seconds = capture.chain.first().and_then(|der| crate::certificates::seconds_until_expiry(der, now));
-                if security_tone(false, seconds) == SecurityTone::Expiring {
-                    let days = seconds.map(|seconds| (seconds / 86_400).max(0)).unwrap_or(0);
-                    ui.colored_label(theme::colors(ui).warning, format!("Connection verified · certificate expires in {days} days"));
-                } else {
-                    ui.heading("Connection verified");
+                let tone = security_tone(false, seconds, hostname_skipped);
+                match tone {
+                    SecurityTone::Expiring => {
+                        let days = seconds.map(|seconds| (seconds / 86_400).max(0)).unwrap_or(0);
+                        ui.label(egui::RichText::new(icons::Icon::Warning.text(&format!("Connection verified · certificate expires in {days} days"))).strong().color(p.warning));
+                    }
+                    SecurityTone::HostnameSkipped => {
+                        ui.label(egui::RichText::new(icons::Icon::Warning.text("Connected · hostname not checked")).strong().color(p.warning));
+                    }
+                    _ => {
+                        ui.label(egui::RichText::new(icons::Icon::TlsVerified.text("Connection verified")).size(16.0).strong().color(p.accent));
+                    }
                 }
             }
-            ui.label(format!("Protocol: {}", capture.protocol.unwrap_or("Negotiated TLS")));
+            ui.add_space(6.0);
             let host = one_line(&capture.endpoint_host);
-            let host_result = if failure.is_some() { " · mismatch or unverified" } else if capture.chain.is_empty() { " · not verified" } else { " · matches certificate" };
-            ui.label(format!("Hostname: {host}{host_result}"));
-            ui.label(format!("Trust: {}", one_line(&capture.trust_source)));
+            let host_result = if failure.is_some() {
+                "mismatch or unverified"
+            } else if capture.chain.is_empty() {
+                "not verified"
+            } else if hostname_skipped {
+                "not checked (hostname verification skipped)"
+            } else {
+                "matches certificate"
+            };
+            output::show(ui, "Protocol", capture.protocol.unwrap_or("Negotiated TLS"));
+            output::show(ui, "Hostname", &format!("{host} · {host_result}"));
+            output::show(ui, "Trust", &one_line(&capture.trust_source));
             ui.separator();
-            ui.strong("Certificate chain sent by server");
+            ui.label(egui::RichText::new("Certificate chain sent by server").strong());
             if capture.chain.is_empty() { ui.label("No certificate was received."); }
             for (index, der) in capture.chain.iter().take(10).enumerate() {
                 let parts = crate::certificates::inspect(der, crate::certificates::Kind::Certificate, x509_parser::time::ASN1Time::now().timestamp());
@@ -1532,13 +1648,13 @@ impl Workspace {
     fn save_tls_chain(&mut self, chain: &[Vec<u8>]) {
         use std::io::Write;
         if chain.is_empty() {
-            self.note("No server certificate was captured; nothing to save".into());
+            self.fail("No server certificate was captured; nothing to save".into());
             return;
         }
         let path = match crate::model::expand_local_path(&self.tls_pem_path) {
             Ok(path) => path,
             Err(msg) => {
-                self.note(msg);
+                self.fail(msg);
                 return;
             }
         };
@@ -1560,7 +1676,7 @@ impl Workspace {
         });
         match result {
             Ok(()) => self.note("Server-sent certificate chain saved as PEM".into()),
-            Err(_) => self.note("Could not save PEM chain; choose a new writable file path".into()),
+            Err(_) => self.fail("Could not save PEM chain; choose a new writable file path".into()),
         }
     }
     fn entry_view(&mut self, ui: &mut egui::Ui) {
@@ -1735,7 +1851,7 @@ impl Workspace {
                     .clicked()
                 {
                     if !valid_attribute(&self.attribute) || protected_attribute(&self.attribute) {
-                        self.note("Choose an editable attribute description".into());
+                        self.fail("Choose an editable attribute description".into());
                     } else {
                         let values = if self.binary {
                             self.value
@@ -1746,7 +1862,7 @@ impl Workspace {
                             Ok(self.value.lines().map(|s| s.as_bytes().to_vec()).collect())
                         };
                         match values {
-                            Err(e) => self.note(e.into()),
+                            Err(e) => self.fail(e.into()),
                             Ok(values) => {
                                 let change = if self.remove_attribute {
                                     AttributeChange::Delete(self.attribute.clone(), vec![])
@@ -1802,7 +1918,7 @@ impl Workspace {
                 true
             }
             Err(message) => {
-                self.note(message);
+                self.fail(message);
                 false
             }
         }
@@ -1818,7 +1934,7 @@ impl Workspace {
                     self.filter = filter;
                 }
                 Err(message) => {
-                    self.note(message);
+                    self.fail(message);
                     return;
                 }
             }
@@ -1835,7 +1951,7 @@ impl Workspace {
             }
         }
         if self.base.trim().is_empty() {
-            self.note(
+            self.fail(
                 "Cannot run search: choose a search base DN first (for example a naming context from the directory tree)"
                     .into(),
             );
@@ -1903,7 +2019,7 @@ impl Workspace {
                         if ui.button("Use equality").clicked() {
                             match equality_filter(&self.builder_attr, &self.builder_value) {
                                 Ok(f) => self.filter = f,
-                                Err(e) => self.note(e),
+                                Err(e) => self.fail(e),
                             }
                         }
                         if ui.button("Use presence").clicked()
@@ -2146,8 +2262,8 @@ impl Workspace {
                 self.preview = true;
                 self.destructive_confirmed = false;
             }
-            Ok(_) => self.note("Import requires 1 to 250 records; split larger imports".into()),
-            Err(e) => self.note(e),
+            Ok(_) => self.fail("Import requires 1 to 250 records; split larger imports".into()),
+            Err(e) => self.fail(e),
         }
     }
     fn set_credential_export(&mut self, include: bool) {
@@ -2167,34 +2283,34 @@ impl Workspace {
         let path = match crate::model::expand_local_path(&self.file) {
             Ok(path) => path,
             Err(message) => {
-                self.note(message);
+                self.fail(message);
                 return;
             }
         };
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.note(
+                self.fail(
                     "Cannot read LDIF file: file not found; check the path (for example ~/Downloads/entries.ldif)"
                         .into(),
                 );
                 return;
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                self.note("Cannot read LDIF file: permission denied".into());
+                self.fail("Cannot read LDIF file: permission denied".into());
                 return;
             }
             Err(_) => {
-                self.note("Cannot read LDIF file; check the file path and permissions".into());
+                self.fail("Cannot read LDIF file; check the file path and permissions".into());
                 return;
             }
         };
         if meta.is_dir() {
-            self.note("Cannot read LDIF file: path is a directory, not a file".into());
+            self.fail("Cannot read LDIF file: path is a directory, not a file".into());
             return;
         }
         if meta.len() > 16 * 1024 * 1024 {
-            self.note("Cannot read LDIF file: file exceeds the 16 MiB maximum".into());
+            self.fail("Cannot read LDIF file: file exceeds the 16 MiB maximum".into());
             return;
         }
         match std::fs::read_to_string(&path) {
@@ -2205,12 +2321,12 @@ impl Workspace {
                 self.note("LDIF file loaded into draft".into());
             }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                self.note("Cannot read LDIF file: file is not valid UTF-8".into());
+                self.fail("Cannot read LDIF file: file is not valid UTF-8".into());
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                self.note("Cannot read LDIF file: permission denied".into());
+                self.fail("Cannot read LDIF file: permission denied".into());
             }
-            Err(_) => self.note("Cannot read LDIF file (UTF-8, maximum 16 MiB)".into()),
+            Err(_) => self.fail("Cannot read LDIF file (UTF-8, maximum 16 MiB)".into()),
         }
     }
     fn save_ldif_file(&mut self) {
@@ -2218,7 +2334,7 @@ impl Workspace {
         let path = match crate::model::expand_local_path(&self.file) {
             Ok(path) => path,
             Err(message) => {
-                self.note(message);
+                self.fail(message);
                 return;
             }
         };
@@ -2235,20 +2351,20 @@ impl Workspace {
         {
             Ok(()) => self.note("LDIF saved to new file".into()),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                self.note(
+                self.fail(
                     "Cannot create file: file already exists (existing files are never overwritten)"
                         .into(),
                 );
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.note(
+                self.fail(
                     "Cannot create file: parent folder does not exist; check the file path".into(),
                 );
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                self.note("Cannot create file: permission denied (folder is not writable)".into());
+                self.fail("Cannot create file: permission denied (folder is not writable)".into());
             }
-            Err(_) => self.note(
+            Err(_) => self.fail(
                 "Cannot create file; enter a full file path in a writable folder (existing files are never overwritten)"
                     .into(),
             ),
@@ -2591,38 +2707,59 @@ fn attribute_display(name: &str, bytes: &[u8]) -> String {
         display(bytes)
     }
 }
-fn status_color(ui: &egui::Ui, message: &str) -> egui::Color32 {
-    let p = theme::colors(ui);
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("limit") || lower.contains("incomplete") {
-        p.warning
-    } else if [
-        "failed",
-        "cannot",
-        "unavailable",
-        "invalid",
-        "denied",
-        "could not",
-        "error",
-        "not found",
-        "timed out",
-        "refused",
-        "mismatch",
-        "expired",
-        "not trusted",
-        "omitted",
-    ]
-    .iter()
-    .any(|word| lower.contains(word))
-    {
-        p.error
-    } else {
-        p.text
-    }
-}
 fn display(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec())
         .unwrap_or_else(|_| format!("base64: {}", STANDARD.encode(bytes)))
+}
+
+/// Whether the updater header pill should render for this state machine snapshot.
+fn update_pill_visible(
+    enabled: bool,
+    state: &crate::updater::State,
+    feedback: bool,
+    dismissed: bool,
+) -> bool {
+    if !enabled {
+        return feedback && !dismissed;
+    }
+    match state {
+        // Actionable / in-progress states ignore dismiss so Download/Restart stay reachable.
+        crate::updater::State::Available { .. }
+        | crate::updater::State::Downloading { .. }
+        | crate::updater::State::Ready { .. } => true,
+        crate::updater::State::Checking | crate::updater::State::Failed(_) => !dismissed,
+        crate::updater::State::Current => feedback && !dismissed,
+    }
+}
+
+/// Quiet Current / Failed / disabled notices may be dismissed; Available and Ready may not.
+fn update_pill_dismissible(state: &crate::updater::State) -> bool {
+    !matches!(
+        state,
+        crate::updater::State::Available { .. }
+            | crate::updater::State::Downloading { .. }
+            | crate::updater::State::Ready { .. }
+    )
+}
+
+/// Two-step discard clicks while a pending write draft exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscardClick {
+    Discard,
+    Confirm,
+    Keep,
+}
+/// Returns `(armed, should_clear_pending)` after one discard-control click.
+fn apply_discard_draft(armed: bool, pending_len: usize, click: DiscardClick) -> (bool, bool) {
+    if pending_len == 0 {
+        return (false, false);
+    }
+    match click {
+        DiscardClick::Discard if !armed => (true, false),
+        DiscardClick::Confirm if armed => (false, true),
+        DiscardClick::Keep => (false, false),
+        _ => (armed, false),
+    }
 }
 fn theme_name(preference: egui::ThemePreference) -> Option<String> {
     match preference {
@@ -2682,9 +2819,138 @@ impl Workspace {
             self.cancel_page();
         }
     }
+    fn request_update_check(&mut self) {
+        self.update_feedback = true;
+        self.update_pill_dismissed = false;
+        if self.updater.enabled() {
+            self.updater.check_now();
+        }
+    }
+    /// Compact Rex-style header status pill for updater state (findings 2 + 5).
+    fn updater_pill(&mut self, ui: &mut egui::Ui) {
+        let enabled = self.updater.enabled();
+        let state = self.updater.state().clone();
+        let show = update_pill_visible(
+            enabled,
+            &state,
+            self.update_feedback,
+            self.update_pill_dismissed,
+        );
+        if !show {
+            return;
+        }
+        let dismissible = update_pill_dismissible(&state);
+        let p = theme::colors(ui);
+        let (stroke, icon, label, busy) = if !enabled {
+            (
+                p.border,
+                icons::Icon::Info,
+                "Updates need a stamped release".to_owned(),
+                false,
+            )
+        } else {
+            match &state {
+                crate::updater::State::Checking => {
+                    (p.accent, icons::Icon::Info, "Checking…".to_owned(), true)
+                }
+                crate::updater::State::Current => (
+                    p.border,
+                    icons::Icon::TlsVerified,
+                    "Up to date".to_owned(),
+                    false,
+                ),
+                crate::updater::State::Available { version, .. } => (
+                    p.accent,
+                    icons::Icon::Info,
+                    format!("Update {version}"),
+                    false,
+                ),
+                crate::updater::State::Downloading { .. } => {
+                    (p.accent, icons::Icon::Info, "Downloading…".to_owned(), true)
+                }
+                crate::updater::State::Ready { version, .. } => (
+                    p.accent,
+                    icons::Icon::TlsVerified,
+                    format!("Restart for {version}"),
+                    false,
+                ),
+                crate::updater::State::Failed(message) => {
+                    let short = one_line(message);
+                    let short = if short.len() > 42 {
+                        format!("{}…", &short[..short.floor_char_boundary(40)])
+                    } else {
+                        short
+                    };
+                    (p.error, icons::Icon::Error, short, false)
+                }
+            }
+        };
+        egui::Frame::new()
+            .fill(p.selection)
+            .stroke(egui::Stroke::new(1.0, stroke))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if busy {
+                        ui.spinner();
+                    } else {
+                        ui.label(
+                            egui::RichText::new(icon.glyph().to_string())
+                                .color(stroke)
+                                .size(13.0),
+                        );
+                    }
+                    ui.label(egui::RichText::new(&label).small().color(p.text))
+                        .on_hover_text(if enabled {
+                            state.status_line()
+                        } else {
+                            "Automatic updates run only in stamped release builds (About shows a release version and commit)."
+                                .into()
+                        });
+                    if enabled {
+                        match &state {
+                            crate::updater::State::Available { .. } => {
+                                if ui.small_button("Download").clicked() {
+                                    self.updater.download();
+                                }
+                            }
+                            crate::updater::State::Ready { update, .. } => {
+                                if ui.small_button("Restart").clicked() {
+                                    self.updater.restart(update.clone());
+                                }
+                            }
+                            crate::updater::State::Failed(_) | crate::updater::State::Current
+                                if ui.small_button("Retry").clicked() =>
+                            {
+                                self.update_pill_dismissed = false;
+                                self.update_feedback = true;
+                                self.updater.check_now();
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Available / Downloading / Ready stay visible until acted on.
+                    if dismissible
+                        && ui
+                            .small_button("×")
+                            .on_hover_text("Dismiss update notice")
+                            .clicked()
+                    {
+                        self.update_pill_dismissed = true;
+                        self.update_feedback = false;
+                    }
+                });
+            });
+    }
     fn render(&mut self, ui: &mut egui::Ui) {
         self.poll();
         self.updater.poll();
+        #[cfg(target_os = "macos")]
+        if crate::macos_app_menu::take_check_for_updates() {
+            self.request_update_check();
+        }
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
         let palette = theme::colors(ui);
@@ -2699,34 +2965,37 @@ impl Workspace {
                     ui.label(egui::RichText::new("DIRLARK").size(21.0).strong());
                     if ctx.content_rect().width() > 700.0 {
                         ui.label(egui::RichText::new("Directory workbench").color(palette.muted));
+                    } else if ctx.content_rect().width() > 480.0 {
+                        ui.label(egui::RichText::new("Workbench").color(palette.muted));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::button(ui, icons::Icon::Info, "About", true).clicked() {
                             self.about_open = true;
                         }
+                        self.updater_pill(ui);
                         let previous = self.appearance;
                         egui::ComboBox::from_id_salt("appearance")
-                            .width(95.0)
+                            .width(88.0)
                             .selected_text(match self.appearance {
-                                egui::ThemePreference::System => "System theme",
-                                egui::ThemePreference::Dark => "Dark theme",
-                                egui::ThemePreference::Light => "Light theme",
+                                egui::ThemePreference::System => "System",
+                                egui::ThemePreference::Dark => "Dark",
+                                egui::ThemePreference::Light => "Light",
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.appearance,
                                     egui::ThemePreference::System,
-                                    "System theme",
+                                    "System",
                                 );
                                 ui.selectable_value(
                                     &mut self.appearance,
                                     egui::ThemePreference::Dark,
-                                    "Dark theme",
+                                    "Dark",
                                 );
                                 ui.selectable_value(
                                     &mut self.appearance,
                                     egui::ThemePreference::Light,
-                                    "Light theme",
+                                    "Light",
                                 );
                             });
                         if previous != self.appearance {
@@ -2767,49 +3036,32 @@ impl Workspace {
                     if self.busy {
                         ui.spinner();
                     }
-                    let width = (ui.available_width() - 310.0).max(80.0);
-                    ui.add_sized(
-                        [width, 24.0],
-                        egui::Label::new(
-                            egui::RichText::new(&self.status).color(status_color(ui, &self.status)),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.status);
-                    if ui
-                        .add_enabled(
-                            self.active_page.is_some(),
-                            egui::Button::new("Cancel search"),
-                        )
-                        .clicked()
-                    {
-                        self.cancel_page();
-                    }
-                    enum UpdateClick {
-                        Download,
-                        Restart(crate::updater::StagedUpdate),
-                    }
-                    let action = match self.updater.state().clone() {
-                        crate::updater::State::Available { version, .. } => ui
-                            .button(format!("⤓ Update {version} available"))
+                    let severity = self.status_severity;
+                    let status_text = format!(
+                        "{}  {}{}",
+                        severity.icon().glyph(),
+                        severity.prefix(),
+                        self.status
+                    );
+                    let color = severity.color(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                self.active_page.is_some(),
+                                egui::Button::new("Cancel search"),
+                            )
                             .clicked()
-                            .then_some(UpdateClick::Download),
-                        crate::updater::State::Downloading { .. } => {
-                            ui.spinner();
-                            ui.small("Preparing update…");
-                            None
+                        {
+                            self.cancel_page();
                         }
-                        crate::updater::State::Ready { version, update } => ui
-                            .button(format!("↺ Restart to apply {version}"))
-                            .clicked()
-                            .then_some(UpdateClick::Restart(update)),
-                        _ => None,
-                    };
-                    match action {
-                        Some(UpdateClick::Download) => self.updater.download(),
-                        Some(UpdateClick::Restart(update)) => self.updater.restart(update),
-                        None => {}
-                    }
+                        let width = ui.available_width().max(80.0);
+                        ui.add_sized(
+                            [width, 24.0],
+                            egui::Label::new(egui::RichText::new(&status_text).color(color))
+                                .truncate(),
+                        )
+                        .on_hover_text(&self.status);
+                    });
                 });
                 ui.collapsing("Operation log", |ui| {
                     ui.horizontal(|ui| {
@@ -2841,17 +3093,19 @@ impl Workspace {
             .frame(egui::Frame::new().fill(palette.background).inner_margin(18))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (index, (icon, name)) in [
-                        (icons::Icon::Entry, "Entry"),
-                        (icons::Icon::Search, "Search"),
-                        (icons::Icon::Schema, "Schema"),
-                        (icons::Icon::Ldif, "LDIF"),
+                    for (index, (icon, name, tip)) in [
+                        (icons::Icon::Entry, "Entry", "Entry (Cmd/Ctrl+1)"),
+                        (icons::Icon::Search, "Search", "Search (Cmd/Ctrl+2)"),
+                        (icons::Icon::Schema, "Schema", "Schema (Cmd/Ctrl+3)"),
+                        (icons::Icon::Ldif, "LDIF", "LDIF (Cmd/Ctrl+4)"),
                     ]
                     .into_iter()
                     .enumerate()
                     {
                         let selected = self.tab == index;
-                        let response = ui.selectable_value(&mut self.tab, index, icon.text(name));
+                        let response = ui
+                            .selectable_value(&mut self.tab, index, icon.text(name))
+                            .on_hover_text(tip);
                         response.widget_info(move || {
                             egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name)
                         });
@@ -2861,32 +3115,52 @@ impl Workspace {
                 ui.separator();
                 ui.add_space(8.0);
                 if !self.pending.is_empty() && !self.preview {
+                    let pending_count = self.pending.len();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "{} pending write operations · {}",
-                                self.pending.len(),
+                                "{pending_count} pending write operations · {}",
                                 self.profile.name
                             ))
                             .color(palette.warning),
                         );
                         if ui.button("Review draft").clicked() {
                             self.preview = true;
+                            self.discard_draft_armed = false;
                         }
-                        if ui.button("Discard draft").clicked() {
-                            self.pending.clear();
-                            self.expected = None;
-                            self.destructive_confirmed = false;
+                        let click = if self.discard_draft_armed {
+                            if ui
+                                .button(format!("Confirm discard {pending_count} writes"))
+                                .clicked()
+                            {
+                                Some(DiscardClick::Confirm)
+                            } else if ui.button("Keep draft").clicked() {
+                                Some(DiscardClick::Keep)
+                            } else {
+                                None
+                            }
+                        } else if ui.button("Discard draft").clicked() {
+                            Some(DiscardClick::Discard)
+                        } else {
+                            None
+                        };
+                        if let Some(click) = click {
+                            let (armed, clear) = apply_discard_draft(
+                                self.discard_draft_armed,
+                                self.pending.len(),
+                                click,
+                            );
+                            self.discard_draft_armed = armed;
+                            if clear {
+                                self.pending.clear();
+                                self.expected = None;
+                                self.destructive_confirmed = false;
+                            }
                         }
                     });
                     ui.separator();
-                }
-                let color = status_color(ui, &self.status);
-                if color == palette.error
-                    && self.credential_storage.as_ref().err() != Some(&self.status)
-                {
-                    theme::note(ui, "Operation needs attention", &self.status, false);
-                    ui.add_space(8.0);
+                } else {
+                    self.discard_draft_armed = false;
                 }
                 if self.tab == 1 {
                     self.search_view(ui);
@@ -2911,7 +3185,11 @@ impl Workspace {
             self.certificate_viewer = None;
         }
         if self.about_open {
-            self.about_open = about::show(&ctx);
+            let about = about::show(&ctx);
+            self.about_open = about.open;
+            if about.check_updates {
+                self.request_update_check();
+            }
         }
         let capture_ready = !self.busy;
         #[cfg(debug_assertions)]
@@ -3019,19 +3297,36 @@ mod tests {
         };
         let seconds29 = crate::certificates::seconds_until_expiry(&cert(2, 1), now);
         assert_eq!(seconds29, Some(29 * 86_400));
-        assert_eq!(security_tone(false, seconds29), SecurityTone::Expiring);
+        assert_eq!(
+            security_tone(false, seconds29, false),
+            SecurityTone::Expiring
+        );
         let seconds31 = crate::certificates::seconds_until_expiry(&cert(2, 3), now);
         assert_eq!(seconds31, Some(31 * 86_400));
-        assert_eq!(security_tone(false, seconds31), SecurityTone::Verified);
         assert_eq!(
-            security_tone(false, Some(30 * 86_400 - 1)),
+            security_tone(false, seconds31, false),
+            SecurityTone::Verified
+        );
+        assert_eq!(
+            security_tone(false, Some(30 * 86_400 - 1), false),
             SecurityTone::Expiring
         );
         assert_eq!(
-            security_tone(false, Some(30 * 86_400)),
+            security_tone(false, Some(30 * 86_400), false),
             SecurityTone::Verified
         );
-        assert_eq!(security_tone(true, Some(29 * 86_400)), SecurityTone::Failed);
+        assert_eq!(
+            security_tone(true, Some(29 * 86_400), false),
+            SecurityTone::Failed
+        );
+        assert_eq!(
+            security_tone(false, Some(90 * 86_400), true),
+            SecurityTone::HostnameSkipped
+        );
+        assert_eq!(
+            security_tone(true, Some(90 * 86_400), true),
+            SecurityTone::Failed
+        );
         let make_window = |start: (i32, u8, u8), end: (i32, u8, u8)| {
             let mut params =
                 rcgen::CertificateParams::new(vec!["directory.example.org".into()]).unwrap();
@@ -3052,7 +3347,11 @@ mod tests {
             };
             assert_eq!(current_certificate_failure(&capture, now), Some(expected));
             assert_eq!(
-                security_tone(current_certificate_failure(&capture, now).is_some(), None),
+                security_tone(
+                    current_certificate_failure(&capture, now).is_some(),
+                    None,
+                    false
+                ),
                 SecurityTone::Failed
             );
         }
@@ -4055,7 +4354,9 @@ mod tests {
             "Save profile must remain visible while connected"
         );
         assert!(
-            painted.contains("TLS verified") || painted.contains("Hostname check skipped"),
+            painted.contains("TLS verified")
+                || painted.contains("Hostname check skipped")
+                || painted.contains("hostname not checked"),
             "compact connected bar must show TLS status"
         );
         assert!(
@@ -4492,5 +4793,153 @@ mod tests {
                 "rc {rc} missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn update_pill_state_machine_keeps_available_and_ready_visible() {
+        let available = crate::updater::State::Available {
+            version: "1.2.3".into(),
+            archive_url: String::new(),
+            sums_url: String::new(),
+            asset_name: String::new(),
+        };
+        let ready = crate::updater::State::Ready {
+            version: "1.2.3".into(),
+            update: crate::updater::StagedUpdate::for_test(),
+        };
+        let downloading = crate::updater::State::Downloading {
+            version: "1.2.3".into(),
+        };
+        assert!(update_pill_visible(true, &available, false, true));
+        assert!(update_pill_visible(true, &ready, false, true));
+        assert!(update_pill_visible(true, &downloading, false, true));
+        // CheckNow during Downloading must keep a consistent progressive pill (not hide / not Checking).
+        assert!(update_pill_visible(true, &downloading, true, false));
+        assert!(!update_pill_dismissible(&available));
+        assert!(!update_pill_dismissible(&ready));
+        assert!(!update_pill_dismissible(&downloading));
+        assert!(!matches!(
+            &downloading,
+            crate::updater::State::Checking | crate::updater::State::Current
+        ));
+        assert!(update_pill_dismissible(&crate::updater::State::Current));
+        assert!(update_pill_dismissible(&crate::updater::State::Failed(
+            "boom".into()
+        )));
+        assert!(update_pill_dismissible(&crate::updater::State::Checking));
+        assert!(!update_pill_visible(
+            true,
+            &crate::updater::State::Current,
+            false,
+            false
+        ));
+        assert!(update_pill_visible(
+            true,
+            &crate::updater::State::Current,
+            true,
+            false
+        ));
+        assert!(!update_pill_visible(
+            true,
+            &crate::updater::State::Current,
+            true,
+            true
+        ));
+        assert!(!update_pill_visible(
+            true,
+            &crate::updater::State::Failed("x".into()),
+            true,
+            true
+        ));
+        assert!(update_pill_visible(
+            false,
+            &crate::updater::State::Current,
+            true,
+            false
+        ));
+        assert!(!update_pill_visible(
+            false,
+            &crate::updater::State::Current,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn discard_draft_requires_two_steps_before_clearing() {
+        assert_eq!(
+            apply_discard_draft(false, 3, DiscardClick::Discard),
+            (true, false)
+        );
+        assert_eq!(
+            apply_discard_draft(true, 3, DiscardClick::Confirm),
+            (false, true)
+        );
+        assert_eq!(
+            apply_discard_draft(true, 3, DiscardClick::Keep),
+            (false, false)
+        );
+        assert_eq!(
+            apply_discard_draft(false, 3, DiscardClick::Confirm),
+            (false, false)
+        );
+        assert_eq!(
+            apply_discard_draft(false, 0, DiscardClick::Discard),
+            (false, false)
+        );
+        let mut workspace = Workspace::from_path(egui::Context::default(), None, None, false);
+        workspace.pending = vec![crate::ldif::Change::Delete("cn=a,dc=x".into())];
+        assert!(!workspace.discard_draft_armed);
+        let (armed, clear) = apply_discard_draft(
+            workspace.discard_draft_armed,
+            workspace.pending.len(),
+            DiscardClick::Discard,
+        );
+        workspace.discard_draft_armed = armed;
+        assert!(workspace.discard_draft_armed);
+        assert!(!clear);
+        assert_eq!(workspace.pending.len(), 1);
+        let (armed, clear) = apply_discard_draft(
+            workspace.discard_draft_armed,
+            workspace.pending.len(),
+            DiscardClick::Confirm,
+        );
+        workspace.discard_draft_armed = armed;
+        if clear {
+            workspace.pending.clear();
+        }
+        assert!(workspace.pending.is_empty());
+        assert!(!workspace.discard_draft_armed);
+    }
+
+    #[test]
+    fn status_severity_mapping_sets_icon_prefix_and_note_helpers() {
+        assert_eq!(StatusSeverity::Info.prefix(), "");
+        assert_eq!(StatusSeverity::Warning.prefix(), "Warning · ");
+        assert_eq!(StatusSeverity::Error.prefix(), "Error · ");
+        assert_eq!(StatusSeverity::Info.icon(), icons::Icon::Info);
+        assert_eq!(StatusSeverity::Warning.icon(), icons::Icon::Warning);
+        assert_eq!(StatusSeverity::Error.icon(), icons::Icon::Error);
+        let mut workspace = Workspace::from_path(egui::Context::default(), None, None, false);
+        workspace.note("ok".into());
+        assert_eq!(workspace.status_severity, StatusSeverity::Info);
+        assert_eq!(workspace.status, "ok");
+        workspace.warn("careful".into());
+        assert_eq!(workspace.status_severity, StatusSeverity::Warning);
+        assert_eq!(workspace.status, "careful");
+        workspace.fail("broke".into());
+        assert_eq!(workspace.status_severity, StatusSeverity::Error);
+        assert_eq!(workspace.status, "broke");
+    }
+
+    #[test]
+    fn request_update_check_is_reachable_from_about_result_path() {
+        // Cross-platform About trigger must call request_update_check (fixes Linux/Windows dead_code).
+        let mut workspace = Workspace::from_path(egui::Context::default(), None, None, false);
+        assert!(!workspace.update_feedback);
+        workspace.request_update_check();
+        assert!(workspace.update_feedback);
+        assert!(!workspace.update_pill_dismissed);
+        assert!(!workspace.updater.enabled());
     }
 }

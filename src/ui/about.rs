@@ -1,7 +1,17 @@
 //! Local build identity; opening this dialog performs no requests or credential access.
 use super::{egui, output};
-pub fn show(ctx: &egui::Context) -> bool {
+
+/// Result of one About frame: whether the dialog stays open, and whether the user
+/// asked to check for updates (cross-platform trigger for the header status pill).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AboutResult {
+    pub open: bool,
+    pub check_updates: bool,
+}
+
+pub fn show(ctx: &egui::Context) -> AboutResult {
     let mut close = false;
+    let mut check_updates = false;
     let response = egui::Modal::new(egui::Id::unique("about-dirlark")).show(ctx, |ui| {
         ui.set_width((ctx.content_rect().width() - 64.0).clamp(260.0, 640.0));
         ui.heading("About DIRLARK");
@@ -35,11 +45,23 @@ pub fn show(ctx: &egui::Context) -> bool {
                 ui.add_space(4.0);
             });
         ui.add_space(4.0);
-        if ui.button("Close About").clicked() {
-            close = true;
-        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Check for Updates...")
+                .on_hover_text("Check GitHub Releases for a newer DIRLARK build")
+                .clicked()
+            {
+                check_updates = true;
+            }
+            if ui.button("Close About").clicked() {
+                close = true;
+            }
+        });
     });
-    !(close || response.should_close())
+    AboutResult {
+        open: !(close || response.should_close()),
+        check_updates,
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -88,6 +110,7 @@ mod tests {
             labels.contains("Certificate inspection is display only"),
             "{labels}"
         );
+        assert!(labels.contains("Check for Updates..."), "{labels}");
         assert!(labels.contains("Close About"), "{labels}");
         assert!(labels.matches("Copy").count() >= 5, "{labels}");
     }

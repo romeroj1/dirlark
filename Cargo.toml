@@ -40,6 +40,8 @@ unsafe_code = "forbid"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+# Native NSApplication menu (Check for Updates…). default-features off avoids Linux GTK.
+muda = { version = "0.22.2", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "wgpu_no_default_features"] }
