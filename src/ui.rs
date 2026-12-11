@@ -98,6 +98,8 @@ pub struct Workspace {
     connected: bool,
     appearance: egui::ThemePreference,
     about_open: bool,
+    /// Check for Updates... dialog (menu or top-bar control).
+    updates_open: bool,
     include_credentials: bool,
     profiles: Vec<Profile>,
     profile: Profile,
@@ -181,6 +183,10 @@ impl Workspace {
         let mut app = Self::from_path(cc.egui_ctx.clone(), path, None, smoke);
         if !smoke && crate::updater::release_build_enabled() {
             app.updater = crate::updater::Updater::start(cc.egui_ctx.clone());
+        }
+        #[cfg(target_os = "macos")]
+        if !smoke {
+            crate::macos_app_menu::install();
         }
         if cfg!(target_os = "linux") {
             app.send(Request::CredentialStatus);
@@ -280,6 +286,7 @@ impl Workspace {
             connected: false,
             appearance,
             about_open: false,
+            updates_open: false,
             include_credentials: false,
             profiles,
             base: profile.base_dn.clone(),
@@ -2682,9 +2689,65 @@ impl Workspace {
             self.cancel_page();
         }
     }
+    fn request_update_check(&mut self) {
+        self.updates_open = true;
+        if self.updater.enabled() {
+            self.updater.check_now();
+        }
+    }
+    fn updates_dialog(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let state = self.updater.state().clone();
+        let enabled = self.updater.enabled();
+        let response = egui::Modal::new(egui::Id::unique("check-for-updates")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.0).clamp(280.0, 480.0));
+            ui.heading("Check for Updates");
+            if !enabled {
+                ui.label(
+                    "Automatic updates run only in stamped release builds (About shows a release version and commit).",
+                );
+            } else {
+                ui.label(state.status_line());
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if enabled {
+                    match &state {
+                        crate::updater::State::Available { .. } => {
+                            if ui.button("Download update").clicked() {
+                                self.updater.download();
+                            }
+                        }
+                        crate::updater::State::Ready { update, .. } => {
+                            if ui.button("Restart to apply").clicked() {
+                                self.updater.restart(update.clone());
+                            }
+                        }
+                        crate::updater::State::Checking
+                        | crate::updater::State::Downloading { .. } => {
+                            ui.spinner();
+                        }
+                        crate::updater::State::Current | crate::updater::State::Failed(_) => {
+                            if ui.button("Check again").clicked() {
+                                self.updater.check_now();
+                            }
+                        }
+                    }
+                }
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        self.updates_open = !(close || response.should_close());
+    }
     fn render(&mut self, ui: &mut egui::Ui) {
         self.poll();
         self.updater.poll();
+        #[cfg(target_os = "macos")]
+        if crate::macos_app_menu::take_check_for_updates() {
+            self.request_update_check();
+        }
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
         let palette = theme::colors(ui);
@@ -2703,6 +2766,13 @@ impl Workspace {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::button(ui, icons::Icon::Info, "About", true).clicked() {
                             self.about_open = true;
+                        }
+                        if ui
+                            .button("Check for Updates...")
+                            .on_hover_text("Check GitHub Releases for a newer DIRLARK build")
+                            .clicked()
+                        {
+                            self.request_update_check();
                         }
                         let previous = self.appearance;
                         egui::ComboBox::from_id_salt("appearance")
@@ -2912,6 +2982,9 @@ impl Workspace {
         }
         if self.about_open {
             self.about_open = about::show(&ctx);
+        }
+        if self.updates_open {
+            self.updates_dialog(&ctx);
         }
         let capture_ready = !self.busy;
         #[cfg(debug_assertions)]

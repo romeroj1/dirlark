@@ -36,7 +36,22 @@ pub enum State {
     Failed(String),
 }
 
+impl State {
+    /// Short status line for the Check for Updates dialog / menu feedback.
+    pub fn status_line(&self) -> String {
+        match self {
+            Self::Checking => "Checking for updates…".into(),
+            Self::Current => "You're up to date.".into(),
+            Self::Available { version, .. } => format!("Update {version} is available."),
+            Self::Downloading { version } => format!("Downloading update {version}…"),
+            Self::Ready { version, .. } => format!("Update {version} is ready. Restart to apply."),
+            Self::Failed(message) => message.clone(),
+        }
+    }
+}
+
 enum CommandMessage {
+    CheckNow,
     Download,
     Restart(StagedUpdate),
 }
@@ -52,6 +67,8 @@ pub struct Updater {
     commands: tokio::sync::mpsc::UnboundedSender<CommandMessage>,
     states: mpsc::Receiver<State>,
     state: State,
+    /// False for `idle()` (dev / smoke); true after `start()` for stamped releases.
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +92,7 @@ impl Updater {
             commands,
             states: rx,
             state: State::Current,
+            enabled: false,
         }
     }
     pub fn start(ctx: eframe::egui::Context) -> Self {
@@ -95,11 +113,22 @@ impl Updater {
             commands: command_tx,
             states: state_rx,
             state: State::Checking,
+            enabled: true,
         }
     }
 
     pub fn state(&self) -> &State {
         &self.state
+    }
+    /// True when this updater can talk to GitHub (started for stamped release builds).
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+    /// Trigger an immediate GitHub release check (menu / UI "Check for Updates…").
+    pub fn check_now(&self) {
+        if self.enabled {
+            let _ = self.commands.send(CommandMessage::CheckNow);
+        }
     }
     pub fn download(&self) {
         let _ = self.commands.send(CommandMessage::Download);
@@ -165,6 +194,20 @@ async fn run(
                 }
             }
             message = commands.recv() => match message {
+                Some(CommandMessage::CheckNow) => {
+                    send_state(&states, &ctx, State::Checking);
+                    match latest_release(&client).await {
+                        Ok(Some(found)) => {
+                            available = Some(found.clone());
+                            send_state(&states, &ctx, State::Available { version: found.0, archive_url: found.1, sums_url: found.2, asset_name: found.3 });
+                        }
+                        Ok(None) => {
+                            available = None;
+                            send_state(&states, &ctx, State::Current);
+                        }
+                        Err(_) => send_state(&states, &ctx, State::Failed("Could not check for updates".into())),
+                    }
+                }
                 Some(CommandMessage::Download) => if let Some(found) = available.clone() {
                     let version = found.0.clone();
                     send_state(&states, &ctx, State::Downloading { version: version.clone() });
@@ -701,6 +744,30 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn status_line_covers_each_updater_state() {
+        assert_eq!(State::Checking.status_line(), "Checking for updates…");
+        assert_eq!(State::Current.status_line(), "You're up to date.");
+        assert_eq!(
+            State::Available {
+                version: "v1.2.3".into(),
+                archive_url: String::new(),
+                sums_url: String::new(),
+                asset_name: String::new(),
+            }
+            .status_line(),
+            "Update v1.2.3 is available."
+        );
+        assert_eq!(
+            State::Downloading {
+                version: "v1.2.3".into()
+            }
+            .status_line(),
+            "Downloading update v1.2.3…"
+        );
+        assert!(State::Failed("boom".into()).status_line().contains("boom"));
     }
 
     #[test]

@@ -2,6 +2,8 @@ pub mod build_info;
 pub mod certificates;
 pub mod directory;
 pub mod ldif;
+#[cfg(target_os = "macos")]
+pub mod macos_app_menu;
 pub mod model;
 pub mod page_cache;
 pub mod paging;
