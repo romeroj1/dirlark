@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.0-alpha.7 — prepared
+
+Check for Updates menu and header status pill, connected sidebar layout, rustls/eframe upgrades, and dependency bumps. See [alpha.7 notes](docs/releases/0.1.0-alpha.7.md) for release limits and signing status.
+
+- Added macOS **Check for Updates...** menu and About trigger wired to the in-app updater, with a compact header status pill for Checking / Available / Downloading / Ready / Failed / Up to date. Staged Ready updates are preserved across re-checks; Available / Downloading / Ready pills stay visible until acted on (#30).
+- Hostname-check-skipped trust uses warning tone; status messages use explicit Info / Warning / Error severity; discard draft is two-step; UI symbols route through Phosphor icons (#30).
+- Collapsed Connection panel while connected so the Directory tree uses remaining sidebar height (#27).
+- Migrated TLS to `rustls` 0.23.48 with `aws-lc-rs` (#28).
+- Bumped `eframe` / egui to 0.38.0 with Windows pin and API updates (#29).
+- Bumped `flate2` to 1.1.11 (#22), `dbus-secret-service-keyring-store` to 1.1.0 (#23), and `zip` to 9.9.0 (#24).
+
 ## 0.1.0-alpha.6 — prepared
 
 Replica TLS hostname bypass option, in-app update checker foundation, and dependency security updates. See [alpha.6 notes](docs/releases/0.1.0-alpha.6.md) for release limits and signing status.
