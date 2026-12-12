@@ -23,7 +23,7 @@ def load(name):
 
 class Release(unittest.TestCase):
     def test_workflow_is_tag_only_read_build_write_draft_with_pinned_actions(self):
-        flow = json.loads((ROOT / '.github/workflows/release.yml').read_text())
+        flow = json.loads((ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8'))
         self.assertEqual(flow['on'], {'push': {'tags': ['v*']}})
         self.assertEqual(flow['permissions'], {'contents': 'read'})
         build, publish = flow['jobs']['build'], flow['jobs']['publish']
@@ -96,8 +96,8 @@ class Release(unittest.TestCase):
                         info = tarfile.TarInfo(root + '/' + key)
                         info.size = len(data)
                         tar.addfile(info, io.BytesIO(data))
-            (group / ('BUILD-' + target + '.json')).write_text(json.dumps(metadata))
-            (group / ('SHA256SUMS-' + target)).write_text(draft.digest(path) + '  ' + name + '\n')
+            (group / ('BUILD-' + target + '.json')).write_text(json.dumps(metadata), encoding='utf-8')
+            (group / ('SHA256SUMS-' + target)).write_text(draft.digest(path) + '  ' + name + '\n', encoding='utf-8')
         return draft, commit
 
     def test_exact_three_platforms_hash_identity_and_no_unexpected_assets(self):
@@ -107,7 +107,7 @@ class Release(unittest.TestCase):
             self.assertEqual(len(draft.collect(root, 'v0.1.0-alpha.1', commit)), 6)
             with self.assertRaises(ValueError): draft.collect(root, 'v0.1.0-alpha.1', 'b' * 40)
             item = next(root.glob('*/SHA256SUMS-*'))
-            item.write_text('invalid hash')
+            item.write_text('invalid hash', encoding='utf-8')
             with self.assertRaises(ValueError): draft.collect(root, 'v0.1.0-alpha.1', commit)
 
     def test_draft_uses_verify_tag_and_never_publishes_or_overwrites(self):
@@ -164,7 +164,7 @@ class Release(unittest.TestCase):
 
     def test_icon_assets_are_wired_into_the_public_archives(self):
         draft = load('release_draft')
-        text = (ROOT / 'tools/release_package.py').read_text()
+        text = (ROOT / 'tools/release_package.py').read_text(encoding='utf-8')
         self.assertIn("'CFBundleIconFile': icon_file", text)
         self.assertIn('install_linux_desktop_files(root)', text)
         # The draft validator accepts the nested icon paths and the Linux .desktop file.
@@ -172,30 +172,30 @@ class Release(unittest.TestCase):
                  'r/icons/hicolor/256x256/apps/dirlark.png', 'r/DIRLARK.app/Contents/Resources/AppIcon.icns']
         self.assertEqual(draft.inspect_members(names, {n: 1 for n in names}, lambda n: b'{}', 'r'), {})
         # Windows gets its icon from build.rs at compile time, so the archive layout is unchanged.
-        self.assertIn('rustc-link-arg-bins', (ROOT / 'build.rs').read_text())
+        self.assertIn('rustc-link-arg-bins', (ROOT / 'build.rs').read_text(encoding='utf-8'))
 
     def test_alpha4_notes_default_to_unsigned_and_stay_public_safe(self):
         import re
-        notes = (ROOT / 'docs/releases/0.1.0-alpha.4.md').read_text()
+        notes = (ROOT / 'docs/releases/0.1.0-alpha.4.md').read_text(encoding='utf-8')
         marker = re.search(r'<!-- signing-status -->(.*?)<!-- /signing-status -->', notes, re.S)
         self.assertIsNotNone(marker)
         self.assertIn('not Developer ID signed', marker.group(1))      # true unless the signing tool rewrites it
         self.assertNotIn('notarized and stapled', marker.group(1))
         self.assertNotIn('Team ID', marker.group(1))                 # an unsigned default names no signer
         for name in ('README.md', 'SECURITY.md', 'docs/releases/0.1.0-alpha.4.md'):
-            self.assertIn('4WH9YXBKP7', (ROOT / name).read_text(), name)
-        self.assertIn('do not run', (ROOT / 'README.md').read_text())
+            self.assertIn('4WH9YXBKP7', (ROOT / name).read_text(encoding='utf-8'), name)
+        self.assertIn('do not run', (ROOT / 'README.md').read_text(encoding='utf-8'))
         for name in ('CHANGELOG.md', 'SECURITY.md', 'docs/releases/0.1.0-alpha.4.md'):
-            self.assertNotIn('alpha.3 shipped', (ROOT / name).read_text(), name)
-            self.assertIn('no alpha.3 download', (ROOT / name).read_text().replace('No alpha.3', 'no alpha.3'), name)
+            self.assertNotIn('alpha.3 shipped', (ROOT / name).read_text(encoding='utf-8'), name)
+            self.assertIn('no alpha.3 download', (ROOT / name).read_text(encoding='utf-8').replace('No alpha.3', 'no alpha.3'), name)
         self.assertEqual(len(re.findall('<!-- signing-status -->', notes)), 1)
         self.assertEqual(load('release_package').version('v0.1.0-alpha.4'), '0.1.0-alpha.4')
         for name in ('CHANGELOG.md', 'README.md', 'docs/release-candidate.md', 'docs/releases/0.1.0-alpha.4.md'):
-            self.assertIn('alpha.4', (ROOT / name).read_text(), name)
+            self.assertIn('alpha.4', (ROOT / name).read_text(encoding='utf-8'), name)
         self.assertIn('RUSTSEC-2026-0382', notes)
-        self.assertIn('RUSTSEC-2026-0382', (ROOT / 'CHANGELOG.md').read_text())
+        self.assertIn('RUSTSEC-2026-0382', (ROOT / 'CHANGELOG.md').read_text(encoding='utf-8'))
         for name in ('CHANGELOG.md', 'docs/releases/0.1.0-alpha.4.md', 'docs/releases/0.1.0-alpha.3.md', 'SECURITY.md'):
-            text = (ROOT / name).read_text()
+            text = (ROOT / name).read_text(encoding='utf-8')
             self.assertIsNone(re.search(r'\b192\.168\.|\b10\.\d+\.\d+\.\d+\b|/Users/|forgejo', text, re.I), name)
 
     def test_signing_tool_rewrites_only_the_alpha4_marker(self):
@@ -204,10 +204,10 @@ class Release(unittest.TestCase):
         spec.loader.exec_module(tool)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            original = (ROOT / 'docs/releases/0.1.0-alpha.4.md').read_text()
-            (root / '0.1.0-alpha.4.md').write_text(original)
+            original = (ROOT / 'docs/releases/0.1.0-alpha.4.md').read_text(encoding='utf-8')
+            (root / '0.1.0-alpha.4.md').write_text(original, encoding='utf-8')
             tool.Signer.update_metadata(root, '0.1.0-alpha.4', 'sub-1', 'TEAM')
-            rewritten = (root / '0.1.0-alpha.4.md').read_text()
+            rewritten = (root / '0.1.0-alpha.4.md').read_text(encoding='utf-8')
             self.assertIn('notarized and stapled', rewritten.split('<!-- /signing-status -->')[0])
             self.assertIn('Developer ID Team ID TEAM.', rewritten)
             self.assertIn('TeamIdentifier=TEAM', rewritten)

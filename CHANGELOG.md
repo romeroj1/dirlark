@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.1.0-alpha.7 — prepared
+## 0.1.0-alpha.8 - prepared
+
+Connected sidebar row wrapping so collapsed Connection chrome does not overflow Disconnect / settings controls. See [alpha.8 notes](docs/releases/0.1.0-alpha.8.md) for release limits and signing status.
+
+- Wrap connected Connection identity/TLS cues; put Disconnect and Connection settings on their own right-aligned row; stack Directory "Rows per page" label above its control (#33).
+
+## 0.1.0-alpha.7 - published 2026-12-11 UTC
 
 Check for Updates menu and header status pill, connected sidebar layout, rustls/eframe upgrades, and dependency bumps. See [alpha.7 notes](docs/releases/0.1.0-alpha.7.md) for release limits and signing status.
 
@@ -11,7 +17,7 @@ Check for Updates menu and header status pill, connected sidebar layout, rustls/
 - Bumped `eframe` / egui to 0.38.0 with Windows pin and API updates (#29).
 - Bumped `flate2` to 1.1.11 (#22), `dbus-secret-service-keyring-store` to 1.1.0 (#23), and `zip` to 9.9.0 (#24).
 
-## 0.1.0-alpha.6 — prepared
+## 0.1.0-alpha.6 - prepared
 
 Replica TLS hostname bypass option, in-app update checker foundation, and dependency security updates. See [alpha.6 notes](docs/releases/0.1.0-alpha.6.md) for release limits and signing status.
 
@@ -19,7 +25,7 @@ Replica TLS hostname bypass option, in-app update checker foundation, and depend
 - Added an in-app background update engine and status pill for update notifications, release asset staging, and seamless in-place application restart (Issue #19).
 - Upgraded `url` to 2.5.9 resolving `RUSTSEC-2026-0592`, alongside open Dependabot dependency updates.
 
-## 0.1.0-alpha.5 — published 2026-10-27 UTC
+## 0.1.0-alpha.5 - published 2026-10-27 UTC
 
 Display-only TLS connection evidence, a native credential-store self-test and a Tokio dependency update. See [alpha.5 notes](docs/releases/0.1.0-alpha.5.md) for release limits and signing status.
 
@@ -29,7 +35,7 @@ Display-only TLS connection evidence, a native credential-store self-test and a 
 - Added `tools/release_sign_local.py`, a maintainer-only command to sign and notarize the macOS archive in a draft, verify it, replace draft assets with rollback on failure, and leave publishing as a separate decision.
 - Updated pinned GitHub artifact actions to upload-artifact v7.0.2 and download-artifact v8.0.2. Public development also gained a safety guard, CODEOWNERS and Dependabot Signed-off-by trailer support.
 
-## 0.1.0-alpha.4 — published 2026-10-21 UTC
+## 0.1.0-alpha.4 - published 2026-10-21 UTC
 
 Security update, credential-safety fix, icons and optional macOS Developer ID signing. Windows and Linux archives stay unsigned; whether a macOS download is signed is stated only by the release notes' signing-status line for that archive.
 
@@ -42,7 +48,7 @@ Security update, credential-safety fix, icons and optional macOS Developer ID si
 
 See [alpha.4 notes](docs/releases/0.1.0-alpha.4.md) and [signing process](docs/releases/signing.md).
 
-## 0.1.0-alpha.3 — prepared, unreleased
+## 0.1.0-alpha.3 - prepared, unreleased
 
 Usability, credential-management, diagnostics and packaging fixes following manual macOS testing of alpha.2 (never published). Still unsigned and not Developer-ID signed or notarized.
 
@@ -53,7 +59,7 @@ Usability, credential-management, diagnostics and packaging fixes following manu
 
 See [alpha.3 notes](docs/releases/0.1.0-alpha.3.md).
 
-## 0.1.0-alpha.2 — prepared, unreleased
+## 0.1.0-alpha.2 - prepared, unreleased
 
 Packaging fix only; no application changes since alpha.1 (never published).
 
@@ -61,7 +67,7 @@ Packaging fix only; no application changes since alpha.1 (never published).
 
 See [alpha.2 notes](docs/releases/0.1.0-alpha.2.md).
 
-## 0.1.0-alpha.1 — prepared, unreleased
+## 0.1.0-alpha.1 - prepared, unreleased
 
 First public pre-release candidate of DIRLARK, an original Rust/egui LDAP browser/editor inspired by Apache Directory Studio.
 
