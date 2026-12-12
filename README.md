@@ -12,7 +12,7 @@ Inspired by Apache Directory Studio; not affiliated with or endorsed by the Apac
 
 ## Pre-release downloads and installation
 
-The **0.1.0-alpha.12** release is being prepared (administrator password prompt when replacing a protected `/Applications` install). Once approved and published, its pre-release downloads and SHA256SUMS will be on [GitHub Releases](https://github.com/romeroj1/dirlark/releases). No installer or DMG is provided; updating a root-owned `/Applications` copy may prompt for credentials once. [Alpha.12 notes and limitations](docs/releases/0.1.0-alpha.12.md) · [Changelog](CHANGELOG.md).
+The **0.1.0-alpha.13** release is being prepared (Restart falls back to the staged app when `/Applications` is not writable). Once approved and published, its pre-release downloads and SHA256SUMS will be on [GitHub Releases](https://github.com/romeroj1/dirlark/releases). No installer or DMG is provided; updating a root-owned `/Applications` copy may prompt for credentials once. [Alpha.13 notes and limitations](docs/releases/0.1.0-alpha.13.md) · [Changelog](CHANGELOG.md).
 
 | Platform | Planned download | Runtime evidence / limits |
 |---|---|---|

@@ -809,19 +809,26 @@ pub fn spawn_ready(update: &StagedUpdate) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        // Persist into /Applications so Dock / Spotlight / Finder reopen the new build.
-        // Opening only the staged copy left Applications on the previous version.
-        let installed = install_app_bundle(&launch, &applications_dirlark_app())?;
-        let installed_exe = installed.join("Contents/MacOS/dirlark");
-        if !staged_binary_matches(&installed_exe, &update.executable_sha256) {
-            return Err("Installed update executable changed during copy".into());
-        }
+        // Prefer /Applications so Dock / Spotlight / Finder reopen the new build.
+        // If this running build cannot write Applications (admin-owned install without
+        // elevation support), still open the staged copy so a newer build can
+        // self-promote (including an admin-password retry).
+        let open_path = match install_app_bundle(&launch, &applications_dirlark_app()) {
+            Ok(installed) => {
+                let installed_exe = installed.join("Contents/MacOS/dirlark");
+                if !staged_binary_matches(&installed_exe, &update.executable_sha256) {
+                    return Err("Installed update executable changed during copy".into());
+                }
+                installed
+            }
+            Err(_) => launch,
+        };
         Command::new("/usr/bin/open")
             .arg("-n")
-            .arg(&installed)
+            .arg(&open_path)
             .spawn()
             .map(|_| ())
-            .map_err(|_| "Could not start installed update".into())
+            .map_err(|_| "Could not start update".into())
     }
     #[cfg(not(target_os = "macos"))]
     {
