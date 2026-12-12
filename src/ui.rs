@@ -1113,11 +1113,14 @@ impl Workspace {
             "{}\n{}\nIdentity: {}",
             self.profile.name, self.profile.endpoint, identity
         );
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(&self.profile.name)
-                    .strong()
-                    .color(theme::colors(ui).text),
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&self.profile.name)
+                        .strong()
+                        .color(theme::colors(ui).text),
+                )
+                .truncate(),
             )
             .on_hover_text(&hover);
             ui.label(
@@ -1127,30 +1130,27 @@ impl Workspace {
             )
             .on_hover_text(&hover);
             self.security_lock(ui);
+        });
+        ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Group connection controls together (Disconnect + settings).
-                ui.horizontal(|ui| {
-                    if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy)
-                        .clicked()
-                    {
-                        self.disconnect();
-                    }
-                    let toggle_label = if self.connection_details_open {
-                        "Hide connection"
-                    } else {
-                        "Connection settings"
-                    };
-                    if ui
-                        .toggle_value(&mut self.connection_details_open, toggle_label)
-                        .on_hover_text(
-                            "Show or hide connection settings. The Directory tree uses the remaining sidebar height while this is collapsed.",
-                        )
-                        .changed()
-                        && self.connection_details_open
-                    {
-                        self.reset_connection_scroll = true;
-                    }
-                });
+                if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy).clicked() {
+                    self.disconnect();
+                }
+                let toggle_label = if self.connection_details_open {
+                    "Hide connection"
+                } else {
+                    "Connection settings"
+                };
+                if ui
+                    .toggle_value(&mut self.connection_details_open, toggle_label)
+                    .on_hover_text(
+                        "Show or hide connection settings. The Directory tree uses the remaining sidebar height while this is collapsed.",
+                    )
+                    .changed()
+                    && self.connection_details_open
+                {
+                    self.reset_connection_scroll = true;
+                }
             });
         });
         self.connection_screen_visible = true;
@@ -1323,7 +1323,7 @@ impl Workspace {
         ui.separator();
         ui.add_space(4.0);
         ui.label(egui::RichText::new("Directory").size(16.0).strong());
-        ui.horizontal(|ui| {
+        ui.vertical(|ui| {
             ui.small("Rows per page (25-500)");
             ui.add_enabled(
                 !self.busy,
