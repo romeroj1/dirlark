@@ -1,8 +1,9 @@
 name: CI
+# PR + manual only — no full matrix re-run on push to main after merge
+# (same policy as Forgejo Check; Johann 2026-12-11).
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
