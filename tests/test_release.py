@@ -96,8 +96,8 @@ class Release(unittest.TestCase):
                         info = tarfile.TarInfo(root + '/' + key)
                         info.size = len(data)
                         tar.addfile(info, io.BytesIO(data))
-            (group / ('BUILD-' + target + '.json')).write_text(json.dumps(metadata, encoding='utf-8'))
-            (group / ('SHA256SUMS-' + target)).write_text(draft.digest(path, encoding='utf-8') + '  ' + name + '\n')
+            (group / ('BUILD-' + target + '.json')).write_text(json.dumps(metadata), encoding='utf-8')
+            (group / ('SHA256SUMS-' + target)).write_text(draft.digest(path) + '  ' + name + '\n', encoding='utf-8')
         return draft, commit
 
     def test_exact_three_platforms_hash_identity_and_no_unexpected_assets(self):
