@@ -41,11 +41,14 @@ class Repo:
             email=email, name=name, committer_email=committer_email, committer_name=committer_name,
         )
 
-    def guard(self, *args, extra=None):
+    def guard(self, *args, extra=None, allow_forgejo_ci=False):
         env = dict(os.environ)
         env.pop('DIRLARK_GUARD_EXTRA', None)
+        env.pop('DIRLARK_ALLOW_FORGEJO_CI', None)
         if extra:
             env['DIRLARK_GUARD_EXTRA'] = str(extra)
+        if allow_forgejo_ci:
+            env['DIRLARK_ALLOW_FORGEJO_CI'] = '1'
         return subprocess.run([sys.executable, 'tools/public_guard.py', *args], cwd=self.root, env=env, capture_output=True, text=True)
 
 
@@ -95,6 +98,14 @@ class PublicGuardTests(unittest.TestCase):
                 self.assertIn('must not be committed', result.stderr)
                 self.repo.git('rm', '-q', '-r', '-f', name.split('__')[0])
                 self.repo.git('commit', '-q', '-m', 'rm')
+
+    def test_forgejo_ci_env_allows_forgejo_workflows(self):
+        self.repo.commit(**{'.forgejo__workflows__check.yml': 'name: Check\non: [pull_request]\n'})
+        blocked = self.repo.guard()
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn('must not be committed', blocked.stderr)
+        allowed = self.repo.guard(allow_forgejo_ci=True)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
 
     def test_commit_identity_range(self):
         self.repo.commit(README='base\n')
@@ -169,7 +180,16 @@ class PublicGuardTests(unittest.TestCase):
         self.assertNotIn('swordf', result.stderr)
 
     def test_this_repository_passes(self):
-        result = subprocess.run([sys.executable, 'tools/public_guard.py'], cwd=ROOT, capture_output=True, text=True)
+        env = dict(os.environ)
+        env.pop('DIRLARK_GUARD_EXTRA', None)
+        env.pop('DIRLARK_ALLOW_FORGEJO_CI', None)
+        # Forgejo-canonical checkouts may track .forgejo/; GitHub publish must omit it.
+        if (ROOT / '.forgejo').exists():
+            without = subprocess.run([sys.executable, 'tools/public_guard.py'], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(without.returncode, 1, without.stderr)
+            env = dict(env)
+            env['DIRLARK_ALLOW_FORGEJO_CI'] = '1'
+        result = subprocess.run([sys.executable, 'tools/public_guard.py'], cwd=ROOT, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
