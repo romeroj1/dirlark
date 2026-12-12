@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-alpha.10 - prepared
+
+macOS-only cut: promote a staged launch into `/Applications` so Dock/Finder stay on the new build after upgrades from older Restart paths. See [alpha.10 notes](docs/releases/0.1.0-alpha.10.md) for release limits and signing status.
+
+- When launched from `Application Support/dirlark/versions`, copy into `/Applications` and relaunch (#59).
+
 ## 0.1.0-alpha.9 - prepared
 
 macOS Restart installs into `/Applications`, updater staging/AppleDouble fixes, and GitHub as publish mirror only. See [alpha.9 notes](docs/releases/0.1.0-alpha.9.md) for release limits and signing status.
