@@ -12,7 +12,7 @@ Inspired by Apache Directory Studio; not affiliated with or endorsed by the Apac
 
 ## Pre-release downloads and installation
 
-The **0.1.0-alpha.10** release is being prepared (promote staged macOS launches into `/Applications` so Dock/Finder stay on the new build). Once approved and published, its pre-release downloads and SHA256SUMS will be on [GitHub Releases](https://github.com/romeroj1/dirlark/releases). No installer or DMG is provided and no admin privileges are required. [Alpha.10 notes and limitations](docs/releases/0.1.0-alpha.10.md) · [Changelog](CHANGELOG.md).
+The **0.1.0-alpha.11** release is being prepared (updater picks the highest newer semver so older builds jump straight to the latest alpha). Once approved and published, its pre-release downloads and SHA256SUMS will be on [GitHub Releases](https://github.com/romeroj1/dirlark/releases). No installer or DMG is provided and no admin privileges are required. [Alpha.11 notes and limitations](docs/releases/0.1.0-alpha.11.md) · [Changelog](CHANGELOG.md).
 
 | Platform | Planned download | Runtime evidence / limits |
 |---|---|---|

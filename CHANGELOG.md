@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-alpha.11 - prepared
+
+macOS-only cut: Check for Updates selects the highest newer semver, not the first GitHub API hit. See [alpha.11 notes](docs/releases/0.1.0-alpha.11.md) for release limits and signing status.
+
+- From older alphas (for example 7), offer the newest available release directly instead of an intermediate tag.
+
 ## 0.1.0-alpha.10 - prepared
 
 macOS-only cut: promote a staged launch into `/Applications` so Dock/Finder stay on the new build after upgrades from older Restart paths. See [alpha.10 notes](docs/releases/0.1.0-alpha.10.md) for release limits and signing status.
