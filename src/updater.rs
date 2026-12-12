@@ -819,6 +819,48 @@ fn applications_dirlark_app() -> PathBuf {
     PathBuf::from("/Applications/DIRLARK.app")
 }
 
+/// If this process was started from a staged update under Application Support
+/// (old builds' Restart only `open`s that copy), promote it into `/Applications`
+/// and relaunch from there so Dock/Spotlight stay on the new version.
+///
+/// Returns `Some(ExitCode)` when this process should exit after spawning the
+/// installed app. Returns `None` when no promotion is needed.
+#[cfg(target_os = "macos")]
+pub fn promote_staged_launch_if_needed() -> Option<std::process::ExitCode> {
+    let exe = std::env::current_exe().ok()?;
+    let staged_app = staged_app_bundle_from_exe(&exe)?;
+    let dest = applications_dirlark_app();
+    let dest_exe = dest.join("Contents/MacOS/dirlark");
+    if dest_exe.is_file() {
+        let same = fs::read(&exe)
+            .ok()
+            .zip(fs::read(&dest_exe).ok())
+            .is_some_and(|(a, b)| a == b);
+        if same {
+            return None;
+        }
+    }
+    install_app_bundle(&staged_app, &dest).ok()?;
+    Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg(&dest)
+        .spawn()
+        .ok()?;
+    Some(std::process::ExitCode::SUCCESS)
+}
+
+#[cfg(target_os = "macos")]
+fn staged_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    // .../Application Support/dirlark/versions/<tag>/.../DIRLARK.app/Contents/MacOS/dirlark
+    let versions = versions_root().ok()?;
+    if !exe.starts_with(&versions) {
+        return None;
+    }
+    exe.ancestors()
+        .find(|path| path.file_name().is_some_and(|name| name == "DIRLARK.app"))
+        .map(Path::to_path_buf)
+}
+
 /// Copy a verified staged `.app` onto `dest_app` (normally `/Applications/DIRLARK.app`).
 /// Uses an adjacent temp name, swaps, then removes the previous bundle.
 #[cfg(target_os = "macos")]
@@ -1059,6 +1101,16 @@ mod tests {
         assert!(!is_apple_metadata(Path::new(
             "dirlark-0.1.0/DIRLARK.app/Contents/MacOS/dirlark"
         )));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staged_app_bundle_from_exe_requires_versions_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("other/DIRLARK.app/Contents/MacOS/dirlark");
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::write(&outside, b"x").unwrap();
+        assert!(staged_app_bundle_from_exe(&outside).is_none());
     }
 
     #[cfg(target_os = "macos")]
