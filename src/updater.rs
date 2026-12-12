@@ -348,7 +348,17 @@ async fn latest_release(
         .error_for_status()
         .map_err(|_| ())?;
     let releases: Vec<Release> = response.json().await.map_err(|_| ())?;
-    for release in releases.into_iter().filter(|r| !r.draft) {
+    select_latest_release(&current, &releases)
+}
+
+/// Prefer the highest semver newer than `current`, not the first hit in GitHub's
+/// created_at ordering (which can offer alpha.9 before alpha.10).
+fn select_latest_release(
+    current: &semver::Version,
+    releases: &[Release],
+) -> Result<Option<(String, String, String, String)>, ()> {
+    let mut best: Option<(semver::Version, String, String, String, String)> = None;
+    for release in releases.iter().filter(|r| !r.draft) {
         let tag = release
             .tag_name
             .strip_prefix('v')
@@ -356,30 +366,38 @@ async fn latest_release(
         let Ok(version) = semver::Version::parse(tag) else {
             continue;
         };
-        if version <= current || !release_channel_allows(&current, release.prerelease) {
+        if version <= *current || !release_channel_allows(current, release.prerelease) {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_some_and(|(best_ver, ..)| version <= *best_ver)
+        {
             continue;
         }
         let Some(archive_name) = platform_archive(&release.tag_name) else {
-            return Ok(None);
+            continue;
         };
         let archive = release.assets.iter().find(|a| a.name == archive_name);
         let sums = release.assets.iter().find(|a| a.name == "SHA256SUMS");
-        if let (Some(archive), Some(sums)) = (archive, sums) {
-            trusted_release_asset(
-                &archive.browser_download_url,
-                &release.tag_name,
-                &archive.name,
-            )?;
-            trusted_release_asset(&sums.browser_download_url, &release.tag_name, &sums.name)?;
-            return Ok(Some((
-                release.tag_name,
-                archive.browser_download_url.clone(),
-                sums.browser_download_url.clone(),
-                archive.name.clone(),
-            )));
-        }
+        let (Some(archive), Some(sums)) = (archive, sums) else {
+            continue;
+        };
+        trusted_release_asset(
+            &archive.browser_download_url,
+            &release.tag_name,
+            &archive.name,
+        )?;
+        trusted_release_asset(&sums.browser_download_url, &release.tag_name, &sums.name)?;
+        best = Some((
+            version,
+            release.tag_name.clone(),
+            archive.browser_download_url.clone(),
+            sums.browser_download_url.clone(),
+            archive.name.clone(),
+        ));
     }
-    Ok(None)
+    Ok(best.map(|(_, tag, archive, sums, name)| (tag, archive, sums, name)))
 }
 
 fn release_channel_allows(current: &semver::Version, release_is_prerelease: bool) -> bool {
@@ -1089,6 +1107,41 @@ mod tests {
         assert!(release_identity_enabled("1.2.0", "abc123"));
         assert!(!release_identity_enabled("1.2.0", "dev"));
         assert!(!release_identity_enabled("unknown", "abc123"));
+    }
+
+    #[test]
+    fn select_latest_release_picks_highest_semver_not_first_api_hit() {
+        fn asset(name: &str, tag: &str) -> Asset {
+            Asset {
+                name: name.into(),
+                browser_download_url: format!(
+                    "https://github.com/romeroj1/dirlark/releases/download/{tag}/{name}"
+                ),
+            }
+        }
+        fn release(tag: &str, prerelease: bool) -> Release {
+            let archive = platform_archive(tag).unwrap();
+            Release {
+                draft: false,
+                prerelease,
+                tag_name: tag.into(),
+                assets: vec![asset(&archive, tag), asset("SHA256SUMS", tag)],
+            }
+        }
+        // GitHub often returns by created_at, not semver — 9 before 10.
+        let releases = vec![
+            release("v0.1.0-alpha.9", true),
+            release("v0.1.0-alpha.8", true),
+            release("v0.1.0-alpha.10", true),
+            release("v0.1.0-alpha.7", true),
+        ];
+        let current = semver::Version::parse("0.1.0-alpha.7").unwrap();
+        let found = select_latest_release(&current, &releases).unwrap().unwrap();
+        assert_eq!(found.0, "v0.1.0-alpha.10");
+        assert!(found.3.contains("alpha.10"));
+        let on_nine = semver::Version::parse("0.1.0-alpha.9").unwrap();
+        let found = select_latest_release(&on_nine, &releases).unwrap().unwrap();
+        assert_eq!(found.0, "v0.1.0-alpha.10");
     }
 
     #[test]
