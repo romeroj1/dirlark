@@ -1,0 +1,142 @@
+# In-house Linux gate for jojo/dirlark (Forgejo-canonical).
+# PR + workflow_dispatch only — no full re-run on push to main (Johann 2026-12-11).
+# Sets DIRLARK_ALLOW_FORGEJO_CI=1 so public_guard accepts this .forgejo tree.
+# Never push .forgejo/ to GitHub; release sync must omit it.
+name: Check
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: k8s
+    timeout-minutes: 36
+    steps:
+      - name: Remove a previous attempt of this run
+        run: kubectl delete job dirlark-check-${{ github.run_id }} -n build --ignore-not-found --wait=true
+      - name: Create isolated check Job
+        run: |
+          sed \
+            -e "s/@@RUN_ID@@/${{ github.run_id }}/g" \
+            -e "s|@@SHA@@|${{ github.sha }}|g" \
+            -e "s|@@REPO@@|${{ github.repository }}|g" \
+            -e "s|@@SERVER@@|${{ github.server_url }}|g" \
+            <<'JOB_YAML' | kubectl apply -f -
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: dirlark-check-@@RUN_ID@@
+            namespace: build
+            labels: {ci-role: check, app.kubernetes.io/part-of: ci-check, app: dirlark}
+          spec:
+            ttlSecondsAfterFinished: 600
+            activeDeadlineSeconds: 1800
+            backoffLimit: 0
+            template:
+              metadata:
+                labels: {ci-role: check, app: dirlark}
+              spec:
+                affinity:
+                  nodeAffinity:
+                    requiredDuringSchedulingIgnoredDuringExecution:
+                      nodeSelectorTerms:
+                        - matchExpressions:
+                            - key: kubernetes.io/hostname
+                              operator: NotIn
+                              values: [jrx01]
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 10001
+                  runAsGroup: 10001
+                  fsGroup: 10001
+                  seccompProfile: {type: RuntimeDefault}
+                initContainers:
+                  - name: clone
+                    image: forgejo.jr0.yaru.info/k8s/ci-toolchain-rust@sha256:9a64bb4e40932f04cb30f19dbbe047b7fa4951f6ac63bfee209f596cf7a2b287
+                    env:
+                      - {name: HOME, value: /home/build}
+                      - {name: GIT_SSL_CAINFO, value: /ca/jaru-ca.crt}
+                      - {name: CLONE_URL, value: "@@SERVER@@/@@REPO@@.git"}
+                      - {name: CLONE_SHA, value: "@@SHA@@"}
+                    command: [python3, -c]
+                    args:
+                      - |
+                        import os, subprocess, sys
+                        url = os.environ["CLONE_URL"].strip()
+                        sha = os.environ["CLONE_SHA"].strip()
+                        if not sha or any(c in sha for c in " \n\t\"'`$;&|<>"):
+                            sys.exit(f"refused unsafe sha: {sha!r}")
+                        src = "/work/src"
+                        subprocess.run(["git", "init", "--initial-branch=ci", src], check=True)
+                        subprocess.run(["git", "-C", src, "remote", "add", "origin", url], check=True)
+                        fetch = subprocess.run(
+                            ["git", "-C", src, "fetch", "--depth", "1", "origin", sha],
+                            capture_output=True, text=True,
+                        )
+                        if fetch.returncode != 0:
+                            sys.stderr.write(fetch.stderr)
+                            sys.exit(f"git fetch origin {sha} failed")
+                        subprocess.run(["git", "-C", src, "checkout", "--detach", "FETCH_HEAD"], check=True)
+                        head = subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip()
+                        print(f"checked out {url}@{sha} -> {head}")
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+                    volumeMounts:
+                      - {name: work, mountPath: /work}
+                      - {name: tmp, mountPath: /tmp}
+                      - {name: home, mountPath: /home/build}
+                      - {name: ca, mountPath: /ca, readOnly: true}
+                containers:
+                  - name: check
+                    image: forgejo.jr0.yaru.info/k8s/ci-toolchain-rust@sha256:9a64bb4e40932f04cb30f19dbbe047b7fa4951f6ac63bfee209f596cf7a2b287
+                    workingDir: /work/src
+                    command: [python3, -c]
+                    args:
+                      - |
+                        import os, subprocess, sys
+                        os.environ.setdefault("HOME", "/home/build")
+                        os.environ.setdefault("CARGO_HOME", "/home/build/.cargo")
+                        os.environ.setdefault("CARGO_TARGET_DIR", "/tmp/target")
+                        os.environ["CARGO_INCREMENTAL"] = "0"
+                        os.environ["DIRLARK_ALLOW_FORGEJO_CI"] = "1"
+                        # Do not set SSL_CERT_FILE to the lab-only CA bundle (breaks crates.io / github.com).
+                        rc = subprocess.call([sys.executable, "tools/public_ci.py", "check"])
+                        subprocess.call(["du", "-sh", "/tmp/target", "/home/build/.cargo"])
+                        sys.exit(rc)
+                    env:
+                      - {name: HOME, value: /home/build}
+                      - {name: CARGO_HOME, value: /home/build/.cargo}
+                      - {name: CARGO_TARGET_DIR, value: /tmp/target}
+                      - {name: CARGO_INCREMENTAL, value: "0"}
+                      - {name: CARGO_BUILD_JOBS, value: "4"}
+                      - {name: DIRLARK_ALLOW_FORGEJO_CI, value: "1"}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+                    resources:
+                      requests: {cpu: "1", memory: 2Gi, ephemeral-storage: 8Gi}
+                      limits: {cpu: "4", memory: 6Gi, ephemeral-storage: 24Gi}
+                    volumeMounts:
+                      - {name: work, mountPath: /work}
+                      - {name: tmp, mountPath: /tmp}
+                      - {name: home, mountPath: /home/build}
+                volumes:
+                  - {name: work, emptyDir: {sizeLimit: 4Gi}}
+                  - {name: tmp, emptyDir: {sizeLimit: 16Gi}}
+                  - {name: home, emptyDir: {sizeLimit: 3Gi}}
+                  - name: ca
+                    configMap: {name: jaru-ca-bundle}
+          JOB_YAML
+      - name: Wait for Job outcome
+        run: >-
+          kubectl wait -n build job/dirlark-check-${{ github.run_id }}
+          --for=jsonpath='{.status.conditions[?(@.status=="True")].type}' --timeout=32m
+      - name: Clone logs
+        if: always()
+        run: kubectl logs -n build job/dirlark-check-${{ github.run_id }} -c clone --tail=-1
+      - name: Check logs
+        if: always()
+        run: kubectl logs -n build job/dirlark-check-${{ github.run_id }} -c check --tail=-1
+      - name: Require successful completion
+        if: always()
+        run: kubectl wait -n build job/dirlark-check-${{ github.run_id }} --for=condition=complete --timeout=60s
