@@ -881,8 +881,29 @@ fn staged_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
 
 /// Copy a verified staged `.app` onto `dest_app` (normally `/Applications/DIRLARK.app`).
 /// Uses an adjacent temp name, swaps, then removes the previous bundle.
+///
+/// When the destination is `/Applications/DIRLARK.app` and the user-level copy
+/// fails (admin-owned install), retries via `osascript` with administrator
+/// privileges so macOS shows the password dialog, then `chown`s the app back to
+/// the current user so later updates do not need elevation.
 #[cfg(target_os = "macos")]
 fn install_app_bundle(staged_app: &Path, dest_app: &Path) -> Result<PathBuf, String> {
+    match install_app_bundle_user(staged_app, dest_app) {
+        Ok(path) => Ok(path),
+        Err(user_err) if dest_app == applications_dirlark_app() => {
+            install_app_bundle_elevated(staged_app, dest_app).map_err(|elevated_err| {
+                format!(
+                    "{user_err} macOS may prompt for an administrator password to replace /Applications/DIRLARK.app. ({elevated_err})"
+                )
+            })?;
+            Ok(dest_app.to_path_buf())
+        }
+        Err(user_err) => Err(user_err),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_app_bundle_user(staged_app: &Path, dest_app: &Path) -> Result<PathBuf, String> {
     if staged_app
         .file_name()
         .is_none_or(|name| name != "DIRLARK.app")
@@ -932,6 +953,87 @@ fn install_app_bundle(staged_app: &Path, dest_app: &Path) -> Result<PathBuf, Str
         .arg(dest_app)
         .status();
     Ok(dest_app.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn command_stdout_u32(program: &str, args: &[&str]) -> Result<u32, String> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|_| format!("Could not run {program}"))?;
+    if !output.status.success() {
+        return Err(format!("{program} failed"));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| format!("Could not parse {program} output"))
+}
+
+#[cfg(target_os = "macos")]
+fn sh_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+#[cfg(target_os = "macos")]
+fn applescript_string_literal(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('\"', "\\\""))
+}
+
+#[cfg(target_os = "macos")]
+fn install_app_bundle_elevated(staged_app: &Path, dest_app: &Path) -> Result<(), String> {
+    if dest_app != Path::new("/Applications/DIRLARK.app") {
+        return Err("Elevated install is only allowed for /Applications/DIRLARK.app".into());
+    }
+    let versions = versions_root().map_err(|_| "Could not locate staged update".to_owned())?;
+    if !staged_app.starts_with(&versions)
+        || staged_app
+            .file_name()
+            .is_none_or(|name| name != "DIRLARK.app")
+    {
+        return Err("Elevated install source must be a staged DIRLARK.app".into());
+    }
+    let staged = staged_app
+        .to_str()
+        .ok_or_else(|| "Staged path is not valid UTF-8".to_owned())?;
+    let dest = "/Applications/DIRLARK.app";
+    let staging = "/Applications/DIRLARK.app.dirlark-update";
+    let previous = "/Applications/DIRLARK.app.dirlark-previous";
+    let uid = command_stdout_u32("/usr/bin/id", &["-u"])?;
+    let gid = command_stdout_u32("/usr/bin/id", &["-g"])?;
+    let shell = format!(
+        "/bin/rm -rf {staging} {previous} && \
+         /usr/bin/ditto --norsrc --noextattr {staged} {staging} && \
+         if [ -e {dest} ]; then /bin/mv {dest} {previous}; fi && \
+         /bin/mv {staging} {dest} && \
+         /bin/rm -rf {previous} && \
+         /usr/sbin/chown -R {uid}:{gid} {dest} && \
+         /usr/bin/xattr -dr com.apple.quarantine {dest} || true",
+        staged = sh_single_quote(staged),
+        dest = sh_single_quote(dest),
+        staging = sh_single_quote(staging),
+        previous = sh_single_quote(previous),
+    );
+    let apple = format!(
+        "do shell script {} with administrator privileges",
+        applescript_string_literal(&shell)
+    );
+    let output = Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(&apple)
+        .output()
+        .map_err(|_| "Could not request administrator privileges".to_owned())?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("User canceled") || stderr.contains("-128") {
+            return Err("Administrator password prompt was canceled".into());
+        }
+        return Err(format!(
+            "Administrator install failed: {}",
+            stderr.trim().chars().take(200).collect::<String>()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1164,6 +1266,19 @@ mod tests {
         fs::create_dir_all(outside.parent().unwrap()).unwrap();
         fs::write(&outside, b"x").unwrap();
         assert!(staged_app_bundle_from_exe(&outside).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shell_and_applescript_quoting_round_trips_common_paths() {
+        assert_eq!(
+            sh_single_quote("/Applications/DIRLARK.app"),
+            "'/Applications/DIRLARK.app'"
+        );
+        assert_eq!(sh_single_quote("/tmp/it's"), "'/tmp/it'\"'\"'s'");
+        let lit = applescript_string_literal(r#"do shell script "hi""#);
+        assert!(lit.starts_with('"') && lit.ends_with('"'));
+        assert!(lit.contains(r#"\""#));
     }
 
     #[cfg(target_os = "macos")]
