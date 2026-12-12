@@ -22,40 +22,14 @@ def load(name):
 
 
 class Release(unittest.TestCase):
-    def test_workflow_is_tag_only_read_build_write_draft_with_pinned_actions(self):
-        flow = json.loads((ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8'))
-        self.assertEqual(flow['on'], {'push': {'tags': ['v*']}})
-        self.assertEqual(flow['permissions'], {'contents': 'read'})
-        build, publish = flow['jobs']['build'], flow['jobs']['publish']
-        self.assertEqual(build['permissions'], {'contents': 'read'})
-        self.assertEqual(publish['permissions'], {'contents': 'write'})
-        self.assertEqual(publish['needs'], ['build'])
-        upload = next(step for step in build['steps'] if step.get('name') == 'Upload this run only')
-        self.assertEqual(upload['uses'], 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9')
-        self.assertEqual(upload['with']['name'], 'alpha-${{ matrix.platform }}')
-        self.assertEqual(upload['with']['path'], 'release-out/*')
-        self.assertEqual(upload['with']['retention-days'], 7)
-        self.assertNotIn('archive', upload['with'])  # default archive keeps each multi-file platform set together
-        download = next(step for step in publish['steps'] if step.get('uses', '').startswith('actions/download-artifact@'))
-        self.assertEqual(download['uses'], 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333')
-        self.assertEqual(download['with'], {'pattern': 'alpha-*', 'path': 'release-downloads', 'merge-multiple': False})
-        self.assertEqual(build['strategy']['max-parallel'], 2)
-        self.assertEqual({m['os'] for m in build['strategy']['matrix']['include']}, {'windows-2025', 'macos-15', 'ubuntu-24.04'})
-        for job in (build, publish):
-            self.assertIn("github.repository == 'romeroj1/dirlark'", job['if'])
-            for step in job['steps']:
-                if 'uses' in step:
-                    self.assertRegex(step['uses'], r'^actions/[a-z-]+@[0-9a-f]{40}$')
-                if step.get('uses', '').startswith('actions/checkout@'):
-                    self.assertIs(step['with']['persist-credentials'], False)
-        text = json.dumps(flow)
-        self.assertNotIn('secrets.', text)
-        self.assertNotIn('id-token', text)
-        self.assertNotIn('self-hosted', text)
-        self.assertNotIn('GH_TOKEN', json.dumps(build))
-        self.assertEqual(publish['steps'][-1]['env'], {'GH_TOKEN': '${{ github.token }}'})
-        self.assertNotIn('cargo', json.dumps(publish))
-        self.assertNotIn('setup', json.dumps(publish))
+    def test_github_is_mirror_only_without_actions_workflows(self):
+        # GitHub romeroj1/dirlark is the publish mirror; day-to-day CI is Forgejo Check.
+        self.assertFalse((ROOT / '.github/workflows').exists())
+        readme = (ROOT / '.github/README.md').read_text(encoding='utf-8')
+        self.assertIn('publish mirror', readme.lower())
+        check = (ROOT / '.forgejo/workflows/check.yml').read_text(encoding='utf-8')
+        self.assertIn('pull_request', check)
+        self.assertIn('DIRLARK_ALLOW_FORGEJO_CI', check)
 
     def test_alpha_validation_and_archive_path_and_metadata_guards(self):
         package, draft = load('release_package'), load('release_draft')

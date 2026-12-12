@@ -75,7 +75,9 @@ class Fake:
             for exe in Path(args[3]).rglob('MacOS/dirlark'):
                 exe.chmod(0o755)
         elif tool == 'ditto' and args[:2] == ['-c', '-k']:
-            zip_dir(Path(args[3]), Path(args[4]))
+            # Optional flags (--norsrc/--noextattr/--keepParent) may sit between -k and src/dst.
+            src, dst = args[-2], args[-1]
+            zip_dir(Path(src), Path(dst))
         elif tool == 'ditto':
             shutil.copytree(args[0], args[1])
         elif tool == 'security':
@@ -270,15 +272,13 @@ class SignNotarize(unittest.TestCase):
         text = (ROOT / 'tools/sign_notarize_macos.py').read_text()
         for forbidden in ('--password', '--apple-id', '--team-id', 'APPLE_ID', 'getpass', 'store-credentials",', 'p12', 'security import'):
             self.assertNotIn(forbidden, text)
-        # The public tree has no .forgejo/ (internal workflows are not exported), so only existing files are checked.
-        workflows = [ROOT / '.github/workflows/release.yml', ROOT / '.github/workflows/ci.yml',
-                     ROOT / '.forgejo/workflows/check.yml', ROOT / '.forgejo/workflows/package.yml']
+        # GitHub is mirror-only (no Actions). Day-to-day CI is Forgejo Check; signing stays local.
+        self.assertFalse((ROOT / '.github/workflows').exists())
+        workflows = [ROOT / '.forgejo/workflows/check.yml', ROOT / '.forgejo/workflows/package.yml']
         existing = [w for w in workflows if w.is_file()]
-        self.assertIn(ROOT / '.github/workflows/release.yml', existing)
+        self.assertIn(ROOT / '.forgejo/workflows/check.yml', existing)
         for workflow in existing:
             self.assertNotIn('sign_notarize', workflow.read_text())
-        release = json.loads((ROOT / '.github/workflows/release.yml').read_text())
-        self.assertEqual(release['on'], {'push': {'tags': ['v*']}})
 
     @unittest.skipUnless(sys.platform == 'darwin', 'uses the real codesign/ditto on macOS')
     def test_real_dry_run_on_an_adhoc_sealed_bundle(self):

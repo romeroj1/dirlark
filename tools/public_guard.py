@@ -69,14 +69,24 @@ def scan_text(text, label, rules):
     return found
 
 
+def allow_forgejo_ci_paths():
+    # Forgejo-canonical trees keep .forgejo/workflows for lab act-runners.
+    # GitHub publish must omit .forgejo; without this env the path stays forbidden.
+    return os.environ.get('DIRLARK_ALLOW_FORGEJO_CI') == '1'
+
+
 def scan_tree(rules):
     found = []
     names = git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0')
     for name in filter(None, set(names)):
         path = ROOT / name
         if FORBIDDEN_PATH.search(name):
-            found.append(f'{name}: file type or directory that must not be committed')
-            continue
+            if allow_forgejo_ci_paths() and name.replace('\\', '/').split('/', 1)[0] == '.forgejo':
+                # Still scan workflow contents for private patterns; only the path ban is lifted.
+                pass
+            else:
+                found.append(f'{name}: file type or directory that must not be committed')
+                continue
         if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_BYTES:
             continue
         data = path.read_bytes()
