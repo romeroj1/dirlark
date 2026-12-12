@@ -790,12 +790,88 @@ pub fn spawn_ready(update: &StagedUpdate) -> Result<(), String> {
         return Err("Staged update executable changed after verification".into());
     }
     #[cfg(target_os = "macos")]
-    let result = Command::new("/usr/bin/open").arg("-n").arg(launch).spawn();
+    {
+        // Persist into /Applications so Dock / Spotlight / Finder reopen the new build.
+        // Opening only the staged copy left Applications on the previous version.
+        let installed = install_app_bundle(&launch, &applications_dirlark_app())?;
+        let installed_exe = installed.join("Contents/MacOS/dirlark");
+        if !staged_binary_matches(&installed_exe, &update.executable_sha256) {
+            return Err("Installed update executable changed during copy".into());
+        }
+        Command::new("/usr/bin/open")
+            .arg("-n")
+            .arg(&installed)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "Could not start installed update".into())
+    }
     #[cfg(not(target_os = "macos"))]
-    let result = Command::new(launch).spawn();
-    result
-        .map(|_| ())
-        .map_err(|_| "Could not start staged update".into())
+    {
+        Command::new(launch)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "Could not start staged update".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn applications_dirlark_app() -> PathBuf {
+    PathBuf::from("/Applications/DIRLARK.app")
+}
+
+/// Copy a verified staged `.app` onto `dest_app` (normally `/Applications/DIRLARK.app`).
+/// Uses an adjacent temp name, swaps, then removes the previous bundle.
+#[cfg(target_os = "macos")]
+fn install_app_bundle(staged_app: &Path, dest_app: &Path) -> Result<PathBuf, String> {
+    if staged_app
+        .file_name()
+        .is_none_or(|name| name != "DIRLARK.app")
+    {
+        return Err("Staged update is not DIRLARK.app".into());
+    }
+    let parent = dest_app
+        .parent()
+        .ok_or_else(|| "Install destination has no parent directory".to_owned())?;
+    if !parent.is_dir() {
+        return Err(format!(
+            "Install destination parent missing: {}",
+            parent.display()
+        ));
+    }
+    let staging = parent.join("DIRLARK.app.dirlark-update");
+    let previous = parent.join("DIRLARK.app.dirlark-previous");
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&previous);
+
+    let status = Command::new("/usr/bin/ditto")
+        .args(["--norsrc", "--noextattr"])
+        .arg(staged_app)
+        .arg(&staging)
+        .status()
+        .map_err(|_| "Could not copy update into Applications".to_owned())?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("Could not copy update into Applications".into());
+    }
+
+    if dest_app.exists() && fs::rename(dest_app, &previous).is_err() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("Could not move the previous DIRLARK.app aside".into());
+    }
+    if fs::rename(&staging, dest_app).is_err() {
+        let _ = fs::remove_dir_all(&staging);
+        if previous.exists() {
+            let _ = fs::rename(&previous, dest_app);
+        }
+        return Err("Could not install update into Applications".into());
+    }
+    let _ = fs::remove_dir_all(&previous);
+    // Drop download quarantine if macOS attached it during copy.
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(dest_app)
+        .status();
+    Ok(dest_app.to_path_buf())
 }
 
 #[cfg(test)]
@@ -983,6 +1059,36 @@ mod tests {
         assert!(!is_apple_metadata(Path::new(
             "dirlark-0.1.0/DIRLARK.app/Contents/MacOS/dirlark"
         )));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn install_app_bundle_replaces_destination_atomically() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join("staged/DIRLARK.app");
+        let dest = temp.path().join("Applications/DIRLARK.app");
+        fs::create_dir_all(staged.join("Contents/MacOS")).unwrap();
+        fs::create_dir_all(dest.join("Contents/MacOS")).unwrap();
+        fs::write(staged.join("Contents/MacOS/dirlark"), b"new-binary").unwrap();
+        fs::write(dest.join("Contents/MacOS/dirlark"), b"old-binary").unwrap();
+        let installed = install_app_bundle(&staged, &dest).unwrap();
+        assert_eq!(installed, dest);
+        assert_eq!(
+            fs::read(dest.join("Contents/MacOS/dirlark")).unwrap(),
+            b"new-binary"
+        );
+        assert!(
+            !temp
+                .path()
+                .join("Applications/DIRLARK.app.dirlark-update")
+                .exists()
+        );
+        assert!(
+            !temp
+                .path()
+                .join("Applications/DIRLARK.app.dirlark-previous")
+                .exists()
+        );
     }
 
     #[test]
