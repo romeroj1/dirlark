@@ -12,7 +12,7 @@ Inspired by Apache Directory Studio; not affiliated with or endorsed by the Apac
 
 ## Pre-release downloads and installation
 
-The **0.1.0-alpha.5** release is being prepared. Once approved and published, its pre-release downloads and SHA256SUMS will be on [GitHub Releases](https://github.com/romeroj1/dirlark/releases). No installer or DMG is provided and no admin privileges are required. [Alpha.5 notes and limitations](docs/releases/0.1.0-alpha.5.md) · [Changelog](CHANGELOG.md).
+The **0.1.0-alpha.8** release is being prepared (sidebar layout fix since alpha.7). Once approved and published, its pre-release downloads and SHA256SUMS will be on [GitHub Releases](https://github.com/romeroj1/dirlark/releases). No installer or DMG is provided and no admin privileges are required. [Alpha.8 notes and limitations](docs/releases/0.1.0-alpha.8.md) · [Changelog](CHANGELOG.md).
 
 | Platform | Planned download | Runtime evidence / limits |
 |---|---|---|
