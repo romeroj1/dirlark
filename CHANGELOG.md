@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-alpha.12 - prepared
+
+macOS-only cut: elevate with an administrator password prompt when `/Applications/DIRLARK.app` is not writable. See [alpha.12 notes](docs/releases/0.1.0-alpha.12.md) for release limits and signing status.
+
+- On permission failure installing into `/Applications`, retry via `osascript` administrator privileges and restore ownership to the current user.
+
 ## 0.1.0-alpha.11 - prepared
 
 macOS-only cut: Check for Updates selects the highest newer semver, not the first GitHub API hit. See [alpha.11 notes](docs/releases/0.1.0-alpha.11.md) for release limits and signing status.
