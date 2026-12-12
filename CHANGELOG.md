@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.0-alpha.13 - prepared
+
+macOS-only cut: if Restart cannot write `/Applications`, still open the staged update so the new build can self-promote. See [alpha.13 notes](docs/releases/0.1.0-alpha.13.md).
+
+- Fall back to staged launch when Applications install fails on Restart.
+
 ## 0.1.0-alpha.12 - prepared
 
 macOS-only cut: elevate with an administrator password prompt when `/Applications/DIRLARK.app` is not writable. See [alpha.12 notes](docs/releases/0.1.0-alpha.12.md) for release limits and signing status.
