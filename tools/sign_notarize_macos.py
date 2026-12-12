@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 TARGET = 'aarch64-apple-darwin'
 ARCHIVE = re.compile(r'dirlark-(0\.1\.0-alpha\.[1-9][0-9]{0,2})-' + TARGET + r'\.zip')
@@ -51,8 +52,11 @@ class Signer:
         self.keychain = env.get(ENV_KEYCHAIN, '').strip()
         self.keychain_args = ['--keychain', self.keychain] if self.keychain else []
 
-    def call(self, command, check=True):
-        result = self.run(command)
+    def call(self, command, check=True, env=None):
+        kwargs = {}
+        if env is not None:
+            kwargs['env'] = env
+        result = self.run(command, **kwargs)
         if check and result.returncode != 0:
             # The tool's own output is included so failures are diagnosable. It can name the signing identity
             # or team (public certificate data) but never holds a password: none is ever passed to these tools.
@@ -232,7 +236,14 @@ class Signer:
             # moved into --output. Any failure leaves --output exactly as it was found.
             metadata = self.update_metadata(root, stamp, notarization_id, team)
             candidate = temp / f'{root.name}.zip'
-            self.call(['ditto', '-c', '-k', '--keepParent', str(root), str(candidate)])
+            # --norsrc/--noextattr keeps AppleDouble (._*) out of the zip.
+            # COPYFILE_DISABLE is not enough for ditto -c -k. ditto -x would
+            # rehydrate xattrs; the updater's zip crate extracts `._*` as real
+            # files and breaks the code seal ("app is damaged").
+            self.call([
+                'ditto', '-c', '-k', '--norsrc', '--noextattr', '--keepParent',
+                str(root), str(candidate),
+            ])
             self.final_check(candidate, root.name)
             digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
             receipt = {'archive': candidate.name, 'sha256': digest, 'team_id': team, 'notarization_submission_id': notarization_id,
@@ -275,6 +286,21 @@ class Signer:
             self.call(['xcrun', 'stapler', 'validate', str(app)])
             self.verify_signature(app)
             self.assess(app)
+            # ditto -x rehydrates AppleDouble as xattrs. The in-app updater uses the
+            # zip crate and would materialize `._*` as files, breaking the seal.
+            # Refuse to ship a zip that still embeds those members.
+            apple_meta = []
+            with zipfile.ZipFile(archive) as zf:
+                for info in zf.infolist():
+                    parts = Path(info.filename).parts
+                    if any(part == '__MACOSX' or part.startswith('._') for part in parts):
+                        apple_meta.append(info.filename)
+            if apple_meta:
+                sample = ', '.join(apple_meta[:5])
+                raise SigningError(
+                    f'Final archive embeds AppleDouble/__MACOSX entries ({len(apple_meta)}), e.g. {sample}. '
+                    'The updater extracts those as real files and Gatekeeper reports the app as damaged.'
+                )
 
 
 def path_magic(path):
