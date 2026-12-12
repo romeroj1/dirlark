@@ -280,8 +280,12 @@ async fn run(
                 },
                 Some(CommandMessage::Restart(update)) => {
                     // Relaunch only after an explicit user click on the ready pill.
-                    if spawn_ready(&update).is_ok() {
-                        std::process::exit(0);
+                    match spawn_ready(&update) {
+                        Ok(()) => std::process::exit(0),
+                        Err(message) => {
+                            staged = None;
+                            send_state(&states, &ctx, State::Failed(message));
+                        }
                     }
                 }
                 None => return,
@@ -497,7 +501,9 @@ async fn stage_release(
     let root = versions_root()?;
     let version_dir = root.join(safe_component(&release.0)?);
     fs::create_dir_all(&root).map_err(|_| ())?;
-    fs::create_dir(&version_dir).map_err(|_| ())?;
+    // A prior failed or interrupted stage can leave this directory behind. create_dir
+    // alone then fails forever on Retry; always replace the version slot.
+    prepare_version_dir(&version_dir)?;
     let result = if release.3.ends_with(".zip") {
         extract_zip(&archive, &version_dir)
     } else {
@@ -552,6 +558,16 @@ fn versions_root() -> Result<PathBuf, ()> {
         .ok_or(())?
         .data_dir()
         .join("versions"))
+}
+
+/// Ensure `version_dir` exists and is empty. Removes any leftover tree from a
+/// previous attempt (including cases where `DIRLARK.app` was moved aside and
+/// docs/third-party debris remained).
+fn prepare_version_dir(version_dir: &Path) -> Result<(), ()> {
+    if version_dir.exists() {
+        fs::remove_dir_all(version_dir).map_err(|_| ())?;
+    }
+    fs::create_dir(version_dir).map_err(|_| ())
 }
 
 fn sha256_file(path: &Path) -> Result<[u8; 32], ()> {
@@ -635,6 +651,19 @@ fn safe_relative(path: &Path) -> bool {
         && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// macOS `ditto -c -k` zips often embed AppleDouble (`._*`) and `__MACOSX`.
+/// Extracting those into a signed `.app` adds unsealed files and Gatekeeper
+/// reports the app as damaged. Skip them; real payload entries stay intact.
+fn is_apple_metadata(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(name) => {
+            let name = name.to_string_lossy();
+            name == "__MACOSX" || name.starts_with("._")
+        }
+        _ => false,
+    })
+}
+
 fn extract_zip(bytes: &[u8], root: &Path) -> Result<Vec<PathBuf>, ()> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| ())?;
     if archive.len() > MAX_ENTRIES {
@@ -649,6 +678,9 @@ fn extract_zip(bytes: &[u8], root: &Path) -> Result<Vec<PathBuf>, ()> {
         let member_name = member.name().map_err(|_| ())?;
         if !safe_relative(&relative) || member_name.contains('\\') {
             return Err(());
+        }
+        if is_apple_metadata(&relative) {
+            continue;
         }
         if member
             .unix_mode()
@@ -705,6 +737,9 @@ fn extract_tar_gz(bytes: &[u8], root: &Path) -> Result<Vec<PathBuf>, ()> {
             || !(entry.header().entry_type().is_file() || entry.header().entry_type().is_dir())
         {
             return Err(());
+        }
+        if is_apple_metadata(&relative) {
+            continue;
         }
         if entry.header().entry_type().is_dir() {
             fs::create_dir_all(root.join(relative)).map_err(|_| ())?;
@@ -936,6 +971,34 @@ mod tests {
         assert!(release_identity_enabled("1.2.0", "abc123"));
         assert!(!release_identity_enabled("1.2.0", "dev"));
         assert!(!release_identity_enabled("unknown", "abc123"));
+    }
+
+    #[test]
+    fn apple_metadata_zip_entries_are_skipped() {
+        assert!(is_apple_metadata(Path::new(
+            "dirlark-0.1.0/DIRLARK.app/Contents/MacOS/._dirlark"
+        )));
+        assert!(is_apple_metadata(Path::new("dirlark-0.1.0/._DIRLARK.app")));
+        assert!(is_apple_metadata(Path::new("__MACOSX/dirlark-0.1.0/._foo")));
+        assert!(!is_apple_metadata(Path::new(
+            "dirlark-0.1.0/DIRLARK.app/Contents/MacOS/dirlark"
+        )));
+    }
+
+    #[test]
+    fn prepare_version_dir_replaces_leftover_stage_debris() {
+        let temp = tempfile::tempdir().unwrap();
+        let version_dir = temp.path().join("v0.1.0-alpha.8");
+        fs::create_dir_all(version_dir.join("third-party")).unwrap();
+        fs::write(version_dir.join("README.md"), b"leftover").unwrap();
+        fs::write(version_dir.join("._DIRLARK.app"), b"appledouble").unwrap();
+        prepare_version_dir(&version_dir).unwrap();
+        assert!(version_dir.is_dir());
+        assert!(fs::read_dir(&version_dir).unwrap().next().is_none());
+        // Second call must also succeed (idempotent replace).
+        fs::write(version_dir.join("stale"), b"x").unwrap();
+        prepare_version_dir(&version_dir).unwrap();
+        assert!(fs::read_dir(&version_dir).unwrap().next().is_none());
     }
 
     #[test]
