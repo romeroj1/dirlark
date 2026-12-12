@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-alpha.9 - prepared
+
+macOS Restart installs into `/Applications`, updater staging/AppleDouble fixes, and GitHub as publish mirror only. See [alpha.9 notes](docs/releases/0.1.0-alpha.9.md) for release limits and signing status.
+
+- Restart copies the staged `DIRLARK.app` into `/Applications` before relaunch so Dock/Finder stay on the new build (#57).
+- Replace leftover stage directories on Retry; skip AppleDouble/`__MACOSX` zip members when staging; refuse AppleDouble in signed packaging (#56).
+- Remove GitHub Actions workflows; day-to-day CI stays on the canonical forge, with GitHub used only for public releases.
+
 ## 0.1.0-alpha.8 - prepared
 
 Connected sidebar row wrapping so collapsed Connection chrome does not overflow Disconnect / settings controls. See [alpha.8 notes](docs/releases/0.1.0-alpha.8.md) for release limits and signing status.
