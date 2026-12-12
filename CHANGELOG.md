@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.1.0-alpha.7 — prepared
+## 0.1.0-alpha.8 — prepared
+
+Connected sidebar row wrapping so collapsed Connection chrome does not overflow Disconnect / settings controls. See [alpha.8 notes](docs/releases/0.1.0-alpha.8.md) for release limits and signing status.
+
+- Wrap connected Connection identity/TLS cues; put Disconnect and Connection settings on their own right-aligned row; stack Directory “Rows per page” label above its control (#33).
+
+## 0.1.0-alpha.7 — published 2026-12-11 UTC
 
 Check for Updates menu and header status pill, connected sidebar layout, rustls/eframe upgrades, and dependency bumps. See [alpha.7 notes](docs/releases/0.1.0-alpha.7.md) for release limits and signing status.
 
