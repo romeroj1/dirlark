@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 
 TARGET = 'aarch64-apple-darwin'
@@ -30,6 +31,7 @@ ARCHIVE = re.compile(r'dirlark-(0\.1\.0-alpha\.[1-9][0-9]{0,2})-' + TARGET + r'\
 IDENTIFIER = 'io.github.romeroj1.dirlark'
 ENV_IDENTITY, ENV_PROFILE = 'DEVELOPER_ID_APPLICATION', 'NOTARY_PROFILE'
 ENV_KEYCHAIN = 'DIRLARK_SIGNING_KEYCHAIN'   # optional: a dedicated keychain FILE holding the identity and the notary profile
+DEFAULT_CONFIG = Path.home() / '.config' / 'dirlark' / 'signing.toml'
 OFFICIAL_TEAM_ID = '4WH9YXBKP7'      # public in every signed binary; also stated in README/SECURITY.md. Changing it is a reviewed change.
 TOOLS = ('codesign', 'ditto', 'xcrun', 'spctl', 'security')
 MACHO_MAGIC = {bytes.fromhex(h) for h in ('feedface', 'feedfacf', 'cefaedfe', 'cffaedfe', 'cafebabe', 'bebafeca')}
@@ -47,10 +49,37 @@ def default_run(command, **kwargs):
 class Signer:
     """All external effects go through `run`, so tests drive the whole flow with a fake."""
 
-    def __init__(self, env, run=default_run, which=shutil.which, out=print):
+    def __init__(self, env, run=default_run, which=shutil.which, out=print, config_path=None):
         self.env, self.run, self.which, self.out = env, run, which, out
-        self.keychain = env.get(ENV_KEYCHAIN, '').strip()
+        self.config_path = Path(config_path) if config_path is not None else DEFAULT_CONFIG
+        self.keychain = ''
         self.keychain_args = ['--keychain', self.keychain] if self.keychain else []
+
+    def signing_environment(self, dry_run=False):
+        """Resolve unset environment values from the local, names-only signing config."""
+        values = {ENV_IDENTITY: self.env.get(ENV_IDENTITY, '').strip(),
+                  ENV_PROFILE: self.env.get(ENV_PROFILE, '').strip(),
+                  ENV_KEYCHAIN: self.env.get(ENV_KEYCHAIN, '').strip()}
+        missing = [name for name, value in values.items() if not value]
+        if missing:
+            try:
+                with self.config_path.open('rb') as stream:
+                    config = tomllib.load(stream)
+            except FileNotFoundError:
+                if dry_run or all(values[name] for name in (ENV_IDENTITY, ENV_PROFILE)):
+                    return values[ENV_IDENTITY], values[ENV_PROFILE], values[ENV_KEYCHAIN]
+                raise SigningError('Refusing to run: signing config is missing (see ~/.config/dirlark/signing.toml or --config)') from None
+            except (OSError, tomllib.TOMLDecodeError):
+                raise SigningError('Signing config could not be read') from None
+            fields = {ENV_IDENTITY: 'identity', ENV_PROFILE: 'notary_profile', ENV_KEYCHAIN: 'keychain'}
+            for name in missing:
+                value = config.get(fields[name], '')
+                if isinstance(value, str):
+                    values[name] = value.strip()
+        required_missing = [name for name in (ENV_IDENTITY, ENV_PROFILE) if not values[name]]
+        if required_missing:
+            raise SigningError('Signing config is missing required fields: ' + ', '.join(required_missing))
+        return values[ENV_IDENTITY], values[ENV_PROFILE], values[ENV_KEYCHAIN]
 
     def call(self, command, check=True, env=None):
         kwargs = {}
@@ -65,7 +94,9 @@ class Signer:
 
     # -- preflight ---------------------------------------------------------------------------------
     def environment(self, dry_run):
-        identity, profile = self.env.get(ENV_IDENTITY, ''), self.env.get(ENV_PROFILE, '')
+        identity, profile, keychain = self.signing_environment(dry_run)
+        self.keychain = keychain
+        self.keychain_args = ['--keychain', self.keychain] if self.keychain else []
         missing = [name for name, value in ((ENV_IDENTITY, identity), (ENV_PROFILE, profile)) if not value.strip()]
         self.out(f'Environment: {ENV_IDENTITY} {"set" if identity.strip() else "MISSING"}, {ENV_PROFILE} {"set" if profile.strip() else "MISSING"}')
         if missing and not dry_run:
@@ -312,6 +343,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('source', type=Path, help='CI-built dirlark-<version>-aarch64-apple-darwin.zip (or an unsigned DIRLARK.app)')
     parser.add_argument('--output', type=Path, required=True, help='new or empty directory for the signed zip, SHA256SUMS and receipt')
+    parser.add_argument('--config', type=Path, help='signing config TOML (default: ~/.config/dirlark/signing.toml)')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--dry-run', action='store_true')
     mode.add_argument('--answer-yes', action='store_true')
@@ -319,7 +351,7 @@ def main(argv=None):
     if sys.platform != 'darwin':
         sys.exit('Signing runs on macOS only')
     try:
-        Signer(os.environ).process(args.source, args.output, args.dry_run)
+        Signer(os.environ, config_path=args.config).process(args.source, args.output, args.dry_run)
     except SigningError as error:
         sys.exit(f'ERROR: {error}')
 
