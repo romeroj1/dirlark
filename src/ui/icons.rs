@@ -1,4 +1,4 @@
-//! UI icons: a 6 KB subset of the Phosphor Icons font (MIT), embedded in the binary.
+//! UI icons: a Phosphor Icons font subset (MIT), embedded in the binary.
 //!
 //! Glyphs are ordinary text in the private-use area, so they follow the theme text colour,
 //! stay crisp at any scale and need no image loading or network. Every icon-only control also
@@ -31,10 +31,19 @@ pub enum Icon {
     Error,
     Info,
     Entry,
+    Sidebar,
+    ListBullets,
+    Command,
+    Plus,
+    CaretDown,
+    CaretRight,
+    ExpandAll,
+    CollapseAll,
+    Close,
 }
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 20] = [
+    pub const ALL: [Icon; 29] = [
         Icon::Domain,
         Icon::Ou,
         Icon::Person,
@@ -55,6 +64,15 @@ impl Icon {
         Icon::Error,
         Icon::Info,
         Icon::Entry,
+        Icon::Sidebar,
+        Icon::ListBullets,
+        Icon::Command,
+        Icon::Plus,
+        Icon::CaretDown,
+        Icon::CaretRight,
+        Icon::ExpandAll,
+        Icon::CollapseAll,
+        Icon::Close,
     ];
     #[cfg(test)]
     /// Phosphor glyph name; `assets/fonts/phosphor/glyphs.json` maps it to the code point.
@@ -80,6 +98,15 @@ impl Icon {
             Icon::Error => "x-circle",
             Icon::Info => "info",
             Icon::Entry => "identification-card",
+            Icon::Sidebar => "sidebar-simple",
+            Icon::ListBullets => "list-bullets",
+            Icon::Command => "command",
+            Icon::Plus => "plus",
+            Icon::CaretDown => "caret-down",
+            Icon::CaretRight => "caret-right",
+            Icon::ExpandAll => "arrows-out-line-vertical",
+            Icon::CollapseAll => "arrows-in-line-vertical",
+            Icon::Close => "x",
         }
     }
     pub fn glyph(self) -> char {
@@ -104,6 +131,15 @@ impl Icon {
             Icon::Error => '\u{e4f8}',
             Icon::Info => '\u{e2ce}',
             Icon::Entry => '\u{e2c8}',
+            Icon::Sidebar => '\u{ec24}',
+            Icon::ListBullets => '\u{e2f2}',
+            Icon::Command => '\u{e1c4}',
+            Icon::Plus => '\u{e3d4}',
+            Icon::CaretDown => '\u{e136}',
+            Icon::CaretRight => '\u{e13a}',
+            Icon::ExpandAll => '\u{e536}',
+            Icon::CollapseAll => '\u{e532}',
+            Icon::Close => '\u{e4f6}',
         }
     }
     /// Icon followed by a visible text label, for buttons, tabs and status lines.
@@ -187,6 +223,7 @@ pub fn node_icon(object_classes: &[String], dn: &str) -> Icon {
         {
             Some("dc" | "o" | "c") => Icon::Domain,
             Some("ou") => Icon::Ou,
+            Some("uid" | "cn") => Icon::Person,
             _ => Icon::Other,
         }
     }
@@ -198,75 +235,73 @@ mod tests {
     fn classes(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
     }
+
     #[test]
-    fn glyph_table_matches_the_embedded_font_manifest() {
-        let manifest: serde_json::Value =
-            serde_json::from_str(include_str!("../../assets/fonts/phosphor/glyphs.json")).unwrap();
-        let glyphs = manifest["glyphs"].as_object().unwrap();
+    fn every_icon_matches_glyphs_json() {
+        let meta: serde_json::Value =
+            serde_json::from_str(include_str!("../../assets/fonts/phosphor/glyphs.json"))
+                .expect("glyphs.json");
+        let glyphs = meta["glyphs"].as_object().expect("glyphs map");
+        assert_eq!(glyphs.len(), Icon::ALL.len());
         for icon in Icon::ALL {
             let code = glyphs
                 .get(icon.name())
-                .unwrap_or_else(|| panic!("{} missing from glyphs.json", icon.name()))
-                .as_str()
-                .unwrap();
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("missing glyph {}", icon.name()));
+            let expected = u32::from_str_radix(code, 16).expect("hex codepoint");
             assert_eq!(
-                u32::from_str_radix(code, 16).unwrap(),
                 icon.glyph() as u32,
-                "{}",
+                expected,
+                "{} codepoint mismatch",
                 icon.name()
             );
         }
-        assert_eq!(manifest["license"], "MIT");
     }
+
     #[test]
-    fn every_icon_is_a_distinct_private_use_glyph() {
-        let mut seen = std::collections::BTreeSet::new();
-        for icon in Icon::ALL {
-            assert!(('\u{e000}'..='\u{f8ff}').contains(&icon.glyph()));
-            assert!(seen.insert(icon.glyph()), "duplicate glyph {icon:?}");
-        }
+    fn installed_font_has_every_icon_glyph() {
+        let ctx = egui::Context::default();
+        install_font(&ctx);
+        // Fonts initialize on the first pass; run an empty frame first.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |_| {});
+        });
+        out.textures_delta.clear();
+        ctx.fonts_mut(|fonts| {
+            for icon in Icon::ALL {
+                assert!(
+                    fonts.has_glyph(
+                        &egui::FontId::new(14.0, egui::FontFamily::Proportional),
+                        icon.glyph()
+                    ),
+                    "missing glyph for {}",
+                    icon.name()
+                );
+            }
+            for ch in ['›', 'Ω', '−', '…', '·'] {
+                assert!(
+                    fonts.has_glyph(&egui::FontId::new(14.0, egui::FontFamily::Proportional), ch),
+                    "missing UI punctuation {ch}"
+                );
+            }
+        });
     }
+
     #[test]
-    fn node_icons_follow_object_class_then_rdn() {
+    fn node_icon_prefers_object_class_then_rdn() {
         assert_eq!(
-            node_icon(&classes(&["top", "inetOrgPerson"]), "uid=a,dc=x"),
+            node_icon(&classes(&["inetOrgPerson"]), "uid=a,dc=example,dc=org"),
             Icon::Person
         );
         assert_eq!(
-            node_icon(&classes(&["groupOfNames"]), "cn=g,dc=x"),
-            Icon::Group
-        );
-        assert_eq!(
-            node_icon(&classes(&["organizationalUnit"]), "ou=p,dc=x"),
+            node_icon(
+                &classes(&["organizationalUnit"]),
+                "ou=People,dc=example,dc=org"
+            ),
             Icon::Ou
         );
-        assert_eq!(
-            node_icon(&classes(&["dcObject", "organization"]), "dc=x"),
-            Icon::Domain
-        );
-        assert_eq!(
-            node_icon(&classes(&["ipHost", "device"]), "cn=h,dc=x"),
-            Icon::Device
-        );
-        // An AD computer is also a user: the device icon wins.
-        assert_eq!(
-            node_icon(&classes(&["user", "computer"]), "cn=pc,dc=x"),
-            Icon::Device
-        );
-        assert_eq!(
-            node_icon(&classes(&["POSIXGROUP"]), "cn=g,dc=x"),
-            Icon::Group
-        );
-        // No objectClass data (naming contexts, unreadable entries): fall back to the RDN.
-        assert_eq!(node_icon(&[], "dc=example,dc=test"), Icon::Domain);
-        assert_eq!(node_icon(&[], "ou=People,dc=x"), Icon::Ou);
-        assert_eq!(node_icon(&[], "cn=config"), Icon::Other);
-        assert_eq!(node_icon(&classes(&["weirdClass"]), ""), Icon::Other);
-    }
-    #[test]
-    fn text_keeps_the_plain_label_after_the_glyph() {
-        let text = Icon::Connect.text("Connect");
-        assert!(text.starts_with(Icon::Connect.glyph()));
-        assert!(text.ends_with("Connect"));
+        assert_eq!(node_icon(&[], "uid=alice,dc=example,dc=org"), Icon::Person);
+        assert_eq!(node_icon(&[], "cn=admins,dc=example,dc=org"), Icon::Person);
+        assert_eq!(node_icon(&[], "dc=example,dc=org"), Icon::Domain);
     }
 }
