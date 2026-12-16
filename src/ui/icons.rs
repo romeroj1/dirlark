@@ -39,12 +39,11 @@ pub enum Icon {
     CaretRight,
     ExpandAll,
     CollapseAll,
-    ThemeHalf,
     Close,
 }
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 30] = [
+    pub const ALL: [Icon; 29] = [
         Icon::Domain,
         Icon::Ou,
         Icon::Person,
@@ -73,7 +72,6 @@ impl Icon {
         Icon::CaretRight,
         Icon::ExpandAll,
         Icon::CollapseAll,
-        Icon::ThemeHalf,
         Icon::Close,
     ];
     #[cfg(test)]
@@ -108,7 +106,6 @@ impl Icon {
             Icon::CaretRight => "caret-right",
             Icon::ExpandAll => "arrows-out-line-vertical",
             Icon::CollapseAll => "arrows-in-line-vertical",
-            Icon::ThemeHalf => "circle-half",
             Icon::Close => "x",
         }
     }
@@ -142,7 +139,6 @@ impl Icon {
             Icon::CaretRight => '\u{e13a}',
             Icon::ExpandAll => '\u{e536}',
             Icon::CollapseAll => '\u{e532}',
-            Icon::ThemeHalf => '\u{e18c}',
             Icon::Close => '\u{e4f6}',
         }
     }

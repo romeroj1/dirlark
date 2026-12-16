@@ -493,17 +493,19 @@ fn search_body(
 }
 
 fn footer(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
-    ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new("Filter")
-                .small()
-                .color(theme::colors(ui).muted),
-        );
+    // Right-to-left: utility icons claim width first, then the filter fills the rest.
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        if icons::compact(ui, icons::Icon::CollapseAll, "Tree layout").clicked() {
+            state.layout = ListLayout::Tree;
+        }
+        if icons::compact(ui, icons::Icon::ExpandAll, "Flat list layout").clicked() {
+            state.layout = ListLayout::Flat;
+        }
         let response = ui.add(
             egui::TextEdit::singleline(&mut state.tree_filter)
                 .id(egui::Id::unique("proto1-sidebar-filter"))
                 .hint_text("/ filter tree")
-                .desired_width((ui.available_width() - 96.0).max(60.0)),
+                .desired_width(ui.available_width().max(60.0)),
         );
         if state.focus_filter {
             response.request_focus();
@@ -512,17 +514,6 @@ fn footer(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
         if response.gained_focus() {
             actions.push(Action::FocusFilter);
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icons::compact(ui, icons::Icon::ThemeHalf, "Theme contrast").clicked() {
-                // Host owns appearance; compact affordance only.
-            }
-            if icons::compact(ui, icons::Icon::CollapseAll, "Collapse tree layout").clicked() {
-                state.layout = ListLayout::Tree;
-            }
-            if icons::compact(ui, icons::Icon::ExpandAll, "Expand flat layout").clicked() {
-                state.layout = ListLayout::Flat;
-            }
-        });
     });
 }
 
@@ -535,6 +526,7 @@ pub fn page_size_row(ui: &mut egui::Ui, page_size: &mut u16, busy: bool) {
 }
 
 fn pill_row(ui: &mut egui::Ui, row: &Row, selected: bool, focused: bool) -> egui::Response {
+    use egui::AtomExt as _;
     let p = theme::colors(ui);
     let text = if let Some(n) = row.child_hint {
         format!("{} · {n}", row.label)
@@ -543,18 +535,22 @@ fn pill_row(ui: &mut egui::Ui, row: &Row, selected: bool, focused: bool) -> egui
     };
     let label = row.icon.text(&text);
     let response = ui.add(
-        egui::Button::new(egui::RichText::new(label).color(p.text))
-            .fill(if selected {
-                p.selection
-            } else {
-                egui::Color32::TRANSPARENT
-            })
-            .stroke(egui::Stroke::new(
-                if focused || selected { 1.0 } else { 0.0 },
-                if focused { p.accent } else { p.border },
-            ))
-            .corner_radius(8.0)
-            .min_size(egui::vec2(ui.available_width().max(40.0), 24.0)),
+        egui::Button::new(
+            egui::RichText::new(label)
+                .color(p.text)
+                .atom_align(egui::Align2::LEFT_CENTER),
+        )
+        .fill(if selected {
+            p.selection
+        } else {
+            egui::Color32::TRANSPARENT
+        })
+        .stroke(egui::Stroke::new(
+            if focused || selected { 1.0 } else { 0.0 },
+            if focused { p.accent } else { p.border },
+        ))
+        .corner_radius(8.0)
+        .min_size(egui::vec2(ui.available_width().max(40.0), 24.0)),
     );
     response.on_hover_text(&row.id)
 }

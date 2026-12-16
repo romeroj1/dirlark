@@ -34,6 +34,8 @@ pub struct State {
     pub add_attribute: String,
     pub add_value: String,
     pub add_binary: bool,
+    /// When true, show "N value(s)" under each attribute name.
+    pub show_value_counts: bool,
 }
 
 impl State {
@@ -232,6 +234,14 @@ fn toolbar(
         {
             actions.push(Action::DeleteEntry);
         }
+        if state.view == ViewMode::Table
+            && ui
+                .selectable_label(state.show_value_counts, "#")
+                .on_hover_text("Show value counts under attribute names")
+                .clicked()
+        {
+            state.show_value_counts = !state.show_value_counts;
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let ldif = state.view == ViewMode::Ldif;
             if ui
@@ -334,11 +344,13 @@ fn table_view(
                                     .monospace()
                                     .color(theme::colors(ui).muted),
                             );
-                            ui.small(format!(
-                                "{} {}",
-                                values.len(),
-                                if values.len() == 1 { "value" } else { "values" }
-                            ));
+                            if state.show_value_counts {
+                                ui.small(format!(
+                                    "{} {}",
+                                    values.len(),
+                                    if values.len() == 1 { "value" } else { "values" }
+                                ));
+                            }
                         });
                         ui.vertical(|ui| {
                             ui.set_width(value_width);
@@ -466,15 +478,17 @@ fn attribute_value(
     }
 
     let text = display_value(value);
-    let response = ui
-        .add(egui::Label::new(&text).wrap().sense(egui::Sense::click()))
-        .on_hover_text("Click to edit · Cmd/Ctrl+Enter stages a draft");
-    if response.clicked() && !protected_attribute(name) {
-        state.begin_edit(name, index, &text);
-    }
-    if icons::compact(ui, icons::Icon::Copy, &format!("Copy {name} value")).clicked() {
-        actions.push(Action::CopyText(text));
-    }
+    ui.horizontal(|ui| {
+        let response = ui
+            .add(egui::Label::new(&text).wrap().sense(egui::Sense::click()))
+            .on_hover_text("Click to edit · Cmd/Ctrl+Enter stages a draft");
+        if response.clicked() && !protected_attribute(name) {
+            state.begin_edit(name, index, &text);
+        }
+        if icons::compact(ui, icons::Icon::Copy, &format!("Copy {name} value")).clicked() {
+            actions.push(Action::CopyText(text.clone()));
+        }
+    });
 }
 
 fn breadcrumb(ui: &mut egui::Ui, dn: &str, actions: &mut Vec<Action>) {

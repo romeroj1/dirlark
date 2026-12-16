@@ -14,7 +14,7 @@ import sys
 ICONS = """globe-hemisphere-west folder-simple user users-three desktop-tower database plugs-connected plug
 magnifying-glass tree-structure file-text certificate copy lock-key lock-simple-open shield-check warning x-circle
 info identification-card sidebar-simple list-bullets command plus caret-down caret-right
-arrows-out-line-vertical arrows-in-line-vertical circle-half x""".split()
+arrows-out-line-vertical arrows-in-line-vertical x""".split()
 OUT = Path(__file__).resolve().parents[1] / 'assets/fonts/phosphor'
 
 
