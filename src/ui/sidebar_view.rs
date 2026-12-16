@@ -29,8 +29,8 @@ pub struct State {
     pub layout: ListLayout,
     /// Bottom-pinned tree filter (`/`).
     pub tree_filter: String,
-    /// Recent DNs (most recent first), capped.
-    pub recent: Vec<String>,
+    /// Recent DNs with the icon captured at select time (most recent first).
+    pub recent: Vec<(String, icons::Icon)>,
     /// Keyboard focus index into the currently painted selectable rows.
     pub focus_index: Option<usize>,
     pub focus_filter: bool,
@@ -53,8 +53,8 @@ impl Default for State {
 }
 
 impl State {
-    pub fn remember(&mut self, dn: &str) {
-        push_recent(&mut self.recent, dn, MAX_RECENT);
+    pub fn remember(&mut self, dn: &str, icon: icons::Icon) {
+        push_recent(&mut self.recent, dn, icon, MAX_RECENT);
     }
 
     pub fn set_mode(&mut self, mode: SidebarMode) {
@@ -120,6 +120,8 @@ pub struct Data<'a> {
     pub search_has_more: bool,
     pub search_warning: Option<&'a str>,
     pub filter_error: Option<&'a str>,
+    /// True when palette / connection / schema / LDIF / shortcuts / about / cert / write review is open.
+    pub overlay_open: bool,
     /// Counter of browse rows actually painted this frame (tests assert virtualization).
     pub painted_browse: Option<&'a mut usize>,
 }
@@ -140,7 +142,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, mut data: Data<'_>) -> Vec<Act
     let mut actions = Vec::new();
     if state.collapsed {
         ui.vertical_centered(|ui| {
-            if icon_chrome(ui, "◧", "Expand sidebar (Cmd/Ctrl+B)").clicked() {
+            if icons::compact(ui, icons::Icon::Sidebar, "Expand sidebar (Cmd/Ctrl+B)").clicked() {
                 state.collapsed = false;
                 actions.push(Action::ToggleCollapse);
             }
@@ -148,24 +150,32 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, mut data: Data<'_>) -> Vec<Act
         return actions;
     }
 
-    header(ui, state, &mut actions);
-    ui.add_space(6.0);
-    mode_toggle(ui, state);
-    ui.add_space(6.0);
+    egui::Panel::bottom("proto1-sidebar-footer")
+        .resizable(false)
+        .show_separator_line(true)
+        .show(ui, |ui| footer(ui, state, &mut actions));
 
-    match state.mode {
-        SidebarMode::Browse => browse_body(ui, state, &mut data, &mut actions),
-        SidebarMode::Search => search_body(ui, state, data, &mut actions),
-    }
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            header(ui, state, &mut actions);
+            ui.add_space(6.0);
+            mode_toggle(ui, state);
+            ui.add_space(6.0);
 
-    footer(ui, state, &mut actions);
+            match state.mode {
+                SidebarMode::Browse => browse_body(ui, state, &mut data, &mut actions),
+                SidebarMode::Search => search_body(ui, state, &mut data, &mut actions),
+            }
+        });
+
     actions
 }
 
 fn header(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if icon_chrome(ui, "◧", "Collapse sidebar (Cmd/Ctrl+B)").clicked() {
+        if icons::compact(ui, icons::Icon::Sidebar, "Collapse sidebar (Cmd/Ctrl+B)").clicked() {
             state.collapsed = true;
             actions.push(Action::ToggleCollapse);
         }
@@ -173,27 +183,32 @@ fn header(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
             ListLayout::Tree => "Flat list view",
             ListLayout::Flat => "Tree view",
         };
-        if icons::compact(ui, icons::Icon::Schema, layout_tip).clicked() {
+        if icons::compact(ui, icons::Icon::ListBullets, layout_tip).clicked() {
             state.toggle_layout();
         }
-        if icons::compact(ui, icons::Icon::Search, "Commands (Cmd/Ctrl+K)").clicked() {
+        if icons::compact(ui, icons::Icon::Command, "Commands (Cmd/Ctrl+K)").clicked() {
             actions.push(Action::OpenCommands);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.menu_button(egui::RichText::new("+").strong().size(16.0), |ui| {
-                if ui.button("New entry…").clicked() {
-                    actions.push(Action::NewEntry);
-                    ui.close();
-                }
-                if ui.button("Import LDIF…").clicked() {
-                    actions.push(Action::ImportLdif);
-                    ui.close();
-                }
-                if ui.button("Export subtree…").clicked() {
-                    actions.push(Action::ExportSubtree);
-                    ui.close();
-                }
-            })
+            ui.menu_button(
+                egui::RichText::new(icons::Icon::Plus.glyph().to_string())
+                    .strong()
+                    .size(16.0),
+                |ui| {
+                    if ui.button("New entry…").clicked() {
+                        actions.push(Action::NewEntry);
+                        ui.close();
+                    }
+                    if ui.button("Import LDIF…").clicked() {
+                        actions.push(Action::ImportLdif);
+                        ui.close();
+                    }
+                    if ui.button("Export subtree…").clicked() {
+                        actions.push(Action::ExportSubtree);
+                        ui.close();
+                    }
+                },
+            )
             .response
             .on_hover_text("New / import / export…");
         });
@@ -201,19 +216,20 @@ fn header(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
 }
 
 fn mode_toggle(ui: &mut egui::Ui, state: &mut State) {
+    let browse = state.mode == SidebarMode::Browse;
+    let search = state.mode == SidebarMode::Search;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let browse = state.mode == SidebarMode::Browse;
-        if ui
-            .selectable_label(browse, "Browse")
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let width = (ui.available_width() / 2.0).max(60.0);
+        let browse_resp = ui.add_sized([width, 26.0], egui::Button::selectable(browse, "Browse"));
+        if browse_resp
             .on_hover_text("Directory tree (Cmd/Ctrl+1)")
             .clicked()
         {
             state.set_mode(SidebarMode::Browse);
         }
-        let search = state.mode == SidebarMode::Search;
-        if ui
-            .selectable_label(search, "Search")
+        let search_resp = ui.add_sized([width, 26.0], egui::Button::selectable(search, "Search"));
+        if search_resp
             .on_hover_text("Search in sidebar (Cmd/Ctrl+2)")
             .clicked()
         {
@@ -239,8 +255,8 @@ fn browse_body(
         rows = flatten_rows(&rows);
     }
 
-    let list_height = (ui.available_height() - 52.0).max(80.0);
-    let mut painted: Vec<String> = Vec::new();
+    let selected = data.selected_dn.map(str::to_string);
+    handle_list_keys(ui, state, &rows, data.overlay_open, actions);
 
     if !state.recent.is_empty() && filter.is_empty() {
         ui.label(
@@ -248,28 +264,27 @@ fn browse_body(
                 .small()
                 .color(theme::colors(ui).muted),
         );
-        for dn in state.recent.iter().take(6) {
+        for (dn, icon) in state.recent.iter().take(6) {
             let label = rdn_label(dn).to_string();
-            let selected = data.selected_dn == Some(dn.as_str());
+            let is_selected = selected.as_deref() == Some(dn.as_str());
             if pill_row(
                 ui,
                 &Row {
                     id: dn.clone(),
                     label,
                     depth: 0,
-                    icon: icons::node_icon(&[], dn),
+                    icon: *icon,
                     expandable: false,
                     expanded: false,
                     child_hint: None,
                 },
-                selected,
+                is_selected,
                 false,
             )
             .clicked()
             {
                 actions.push(Action::Select(dn.clone()));
             }
-            painted.push(dn.clone());
         }
         ui.add_space(4.0);
     }
@@ -280,9 +295,6 @@ fn browse_body(
             .color(theme::colors(ui).muted),
     );
 
-    let selected = data.selected_dn.map(str::to_string);
-    handle_list_keys(ui, state, &rows, actions);
-
     if rows.is_empty() {
         ui.small(if data.connected {
             "No matching entries. Clear the filter or expand a branch."
@@ -292,54 +304,71 @@ fn browse_body(
         return;
     }
 
+    let row_height = 26.0;
+    let total = rows.len();
     egui::ScrollArea::vertical()
         .id_salt("proto1-sidebar-browse")
-        .max_height(list_height)
         .auto_shrink([false, false])
-        .show_rows(ui, 24.0, rows.len(), |ui, visible| {
-            for index in visible {
+        .show_rows(ui, row_height, total, |ui, range| {
+            for index in range {
                 if let Some(counter) = data.painted_browse.as_deref_mut() {
                     *counter += 1;
                 }
-                let row = &rows[index];
-                let is_selected = selected.as_deref() == Some(row.id.as_str());
-                let focused = state.focus_index == Some(index);
-                ui.horizontal(|ui| {
-                    if state.layout == ListLayout::Tree {
-                        ui.add_space(row.depth as f32 * 12.0);
-                        if row.expandable {
-                            let mark = if row.expanded { "▾" } else { "▸" };
-                            if ui
-                                .add_enabled(
-                                    !data.busy,
-                                    egui::Button::new(mark)
-                                        .frame(false)
-                                        .min_size(egui::vec2(18.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                actions.push(Action::ToggleExpand(row.id.clone()));
-                            }
-                        } else {
-                            ui.add_space(18.0);
-                        }
-                    }
-                    let response = pill_row(ui, row, is_selected, focused);
-                    if focused {
-                        response.request_focus();
-                    }
-                    if response.clicked() {
-                        state.focus_index = Some(index);
-                        actions.push(Action::Select(row.id.clone()));
-                    }
-                });
-                painted.push(row.id.clone());
+                paint_browse_row(ui, state, data, &rows, index, &selected, actions);
             }
         });
-    let _ = painted;
 }
 
-fn search_body(ui: &mut egui::Ui, state: &mut State, data: Data<'_>, actions: &mut Vec<Action>) {
+fn paint_browse_row(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    data: &Data<'_>,
+    rows: &[Row],
+    index: usize,
+    selected: &Option<String>,
+    actions: &mut Vec<Action>,
+) {
+    let row = &rows[index];
+    let is_selected = selected.as_deref() == Some(row.id.as_str());
+    let focused = state.focus_index == Some(index);
+    ui.horizontal(|ui| {
+        if state.layout == ListLayout::Tree {
+            ui.add_space(row.depth as f32 * 12.0);
+            if row.expandable {
+                let caret = if row.expanded {
+                    icons::Icon::CaretDown
+                } else {
+                    icons::Icon::CaretRight
+                };
+                if ui
+                    .add_enabled(
+                        !data.busy,
+                        egui::Button::new(caret.glyph().to_string())
+                            .frame(false)
+                            .min_size(egui::vec2(18.0, 22.0)),
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::ToggleExpand(row.id.clone()));
+                }
+            } else {
+                ui.add_space(18.0);
+            }
+        }
+        let response = pill_row(ui, row, is_selected, focused);
+        if response.clicked() {
+            state.focus_index = Some(index);
+            actions.push(Action::Select(row.id.clone()));
+        }
+    });
+}
+
+fn search_body(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    data: &mut Data<'_>,
+    actions: &mut Vec<Action>,
+) {
     ui.label(
         egui::RichText::new("LDAP filter")
             .small()
@@ -355,6 +384,10 @@ fn search_body(ui: &mut egui::Ui, state: &mut State, data: Data<'_>, actions: &m
         filter_response.request_focus();
         state.focus_search_filter = false;
     }
+    if filter_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        actions.push(Action::RunSearch);
+    }
+
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Scope")
@@ -373,20 +406,15 @@ fn search_body(ui: &mut egui::Ui, state: &mut State, data: Data<'_>, actions: &m
                     ui.selectable_value(data.search_scope, index, *label);
                 }
             });
-    });
-    ui.label(
-        egui::RichText::new("Base DN")
-            .small()
-            .color(theme::colors(ui).muted),
-    );
-    ui.add(
-        egui::TextEdit::singleline(data.search_base)
-            .hint_text("dc=example,dc=org")
-            .desired_width(f32::INFINITY),
-    );
-
-    ui.horizontal_wrapped(|ui| {
-        page_size_row(ui, data.page_size, data.busy);
+        if theme::primary(
+            ui,
+            &icons::Icon::Search.text("Search"),
+            data.connected && !data.busy,
+        )
+        .clicked()
+        {
+            actions.push(Action::RunSearch);
+        }
     });
 
     ui.horizontal_wrapped(|ui| {
@@ -397,18 +425,24 @@ fn search_body(ui: &mut egui::Ui, state: &mut State, data: Data<'_>, actions: &m
         }
     });
 
+    egui::CollapsingHeader::new("Options")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Base DN")
+                    .small()
+                    .color(theme::colors(ui).muted),
+            );
+            ui.add(
+                egui::TextEdit::singleline(data.search_base)
+                    .hint_text("dc=example,dc=org")
+                    .desired_width(f32::INFINITY),
+            );
+            page_size_row(ui, data.page_size, data.busy);
+        });
+
     if let Some(err) = data.filter_error {
         ui.colored_label(theme::colors(ui).error, err);
-    }
-
-    if theme::primary(
-        ui,
-        &icons::Icon::Search.text("Search"),
-        data.connected && !data.busy,
-    )
-    .clicked()
-    {
-        actions.push(Action::RunSearch);
     }
 
     if let Some(warning) = data.search_warning {
@@ -429,12 +463,10 @@ fn search_body(ui: &mut egui::Ui, state: &mut State, data: Data<'_>, actions: &m
         })
         .collect();
 
-    handle_list_keys(ui, state, &results, actions);
+    handle_list_keys(ui, state, &results, data.overlay_open, actions);
 
-    let list_height = (ui.available_height() - 52.0).max(80.0);
     egui::ScrollArea::vertical()
         .id_salt("proto1-sidebar-search")
-        .max_height(list_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if results.is_empty() {
@@ -445,9 +477,6 @@ fn search_body(ui: &mut egui::Ui, state: &mut State, data: Data<'_>, actions: &m
                 let is_selected = data.selected_dn == Some(row.id.as_str());
                 let focused = state.focus_index == Some(index);
                 let response = pill_row(ui, row, is_selected, focused);
-                if focused {
-                    response.request_focus();
-                }
                 if response.clicked() {
                     state.focus_index = Some(index);
                     actions.push(Action::Select(row.id.clone()));
@@ -464,7 +493,6 @@ fn search_body(ui: &mut egui::Ui, state: &mut State, data: Data<'_>, actions: &m
 }
 
 fn footer(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
-    ui.separator();
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("Filter")
@@ -475,7 +503,7 @@ fn footer(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
             egui::TextEdit::singleline(&mut state.tree_filter)
                 .id(egui::Id::unique("proto1-sidebar-filter"))
                 .hint_text("/ filter tree")
-                .desired_width((ui.available_width() - 72.0).max(60.0)),
+                .desired_width((ui.available_width() - 96.0).max(60.0)),
         );
         if state.focus_filter {
             response.request_focus();
@@ -485,8 +513,14 @@ fn footer(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
             actions.push(Action::FocusFilter);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icons::compact(ui, icons::Icon::Schema, "Expand / collapse layout").clicked() {
-                state.toggle_layout();
+            if icons::compact(ui, icons::Icon::ThemeHalf, "Theme contrast").clicked() {
+                // Host owns appearance; compact affordance only.
+            }
+            if icons::compact(ui, icons::Icon::CollapseAll, "Collapse tree layout").clicked() {
+                state.layout = ListLayout::Tree;
+            }
+            if icons::compact(ui, icons::Icon::ExpandAll, "Expand flat layout").clicked() {
+                state.layout = ListLayout::Flat;
             }
         });
     });
@@ -494,7 +528,7 @@ fn footer(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
 
 /// Optional page-size control kept near the directory list for host wiring.
 pub fn page_size_row(ui: &mut egui::Ui, page_size: &mut u16, busy: bool) {
-    ui.horizontal(|ui| {
+    ui.vertical(|ui| {
         ui.small("Rows per page (25-500)");
         ui.add_enabled(!busy, egui::DragValue::new(page_size).range(25..=500));
     });
@@ -525,19 +559,30 @@ fn pill_row(ui: &mut egui::Ui, row: &Row, selected: bool, focused: bool) -> egui
     response.on_hover_text(&row.id)
 }
 
-fn icon_chrome(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
-    ui.add(egui::Button::new(egui::RichText::new(glyph).size(14.0)).small())
-        .on_hover_text(tip)
+/// Whether list navigation keys should be ignored (text field or overlay active).
+pub fn list_keys_blocked(egui_wants_keyboard: bool, overlay_open: bool) -> bool {
+    egui_wants_keyboard || overlay_open
 }
 
-fn handle_list_keys(ui: &mut egui::Ui, state: &mut State, rows: &[Row], actions: &mut Vec<Action>) {
+fn handle_list_keys(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    rows: &[Row],
+    overlay_open: bool,
+    actions: &mut Vec<Action>,
+) {
     if rows.is_empty() {
+        return;
+    }
+    if list_keys_blocked(ui.ctx().egui_wants_keyboard_input(), overlay_open) {
         return;
     }
     let key = ui.input_mut(|i| {
         [
             egui::Key::ArrowUp,
             egui::Key::ArrowDown,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
             egui::Key::J,
             egui::Key::K,
             egui::Key::Enter,
@@ -554,6 +599,28 @@ fn handle_list_keys(ui: &mut egui::Ui, state: &mut State, rows: &[Row], actions:
             let next = neighbor_index(state.focus_index, rows.len(), -1);
             state.focus_index = Some(next);
         }
+        Some(egui::Key::ArrowRight) => {
+            if let Some(index) = state.focus_index
+                && let Some(row) = rows.get(index)
+            {
+                if row.expandable && !row.expanded {
+                    actions.push(Action::ToggleExpand(row.id.clone()));
+                } else if let Some(child) = first_child_index(rows, index) {
+                    state.focus_index = Some(child);
+                }
+            }
+        }
+        Some(egui::Key::ArrowLeft) => {
+            if let Some(index) = state.focus_index
+                && let Some(row) = rows.get(index)
+            {
+                if row.expandable && row.expanded {
+                    actions.push(Action::ToggleExpand(row.id.clone()));
+                } else if let Some(parent) = parent_index(rows, index) {
+                    state.focus_index = Some(parent);
+                }
+            }
+        }
         Some(egui::Key::Enter) => {
             if let Some(index) = state.focus_index
                 && let Some(row) = rows.get(index)
@@ -563,6 +630,18 @@ fn handle_list_keys(ui: &mut egui::Ui, state: &mut State, rows: &[Row], actions:
         }
         _ => {}
     }
+}
+
+fn first_child_index(rows: &[Row], index: usize) -> Option<usize> {
+    let depth = rows.get(index)?.depth;
+    rows.get(index + 1)
+        .filter(|row| row.depth > depth)
+        .map(|_| index + 1)
+}
+
+fn parent_index(rows: &[Row], index: usize) -> Option<usize> {
+    let depth = rows.get(index)?.depth;
+    (0..index).rev().find(|&i| rows[i].depth < depth)
 }
 
 /// Move focus by `delta` (−1 / +1), wrapping within `len`.
@@ -607,12 +686,17 @@ pub fn flatten_rows(rows: &[Row]) -> Vec<Row> {
     out
 }
 
-pub fn push_recent(recent: &mut Vec<String>, dn: &str, max: usize) {
+pub fn push_recent(
+    recent: &mut Vec<(String, icons::Icon)>,
+    dn: &str,
+    icon: icons::Icon,
+    max: usize,
+) {
     if dn.is_empty() {
         return;
     }
-    recent.retain(|existing| existing != dn);
-    recent.insert(0, dn.to_string());
+    recent.retain(|(existing, _)| existing != dn);
+    recent.insert(0, (dn.to_string(), icon));
     recent.truncate(max);
 }
 
@@ -671,17 +755,42 @@ mod tests {
     #[test]
     fn recent_list_dedupes_and_caps() {
         let mut recent = Vec::new();
-        push_recent(&mut recent, "uid=a,dc=example,dc=org", 3);
-        push_recent(&mut recent, "uid=b,dc=example,dc=org", 3);
-        push_recent(&mut recent, "uid=a,dc=example,dc=org", 3);
-        push_recent(&mut recent, "uid=c,dc=example,dc=org", 3);
-        push_recent(&mut recent, "uid=d,dc=example,dc=org", 3);
+        push_recent(
+            &mut recent,
+            "uid=a,dc=example,dc=org",
+            icons::Icon::Person,
+            3,
+        );
+        push_recent(
+            &mut recent,
+            "uid=b,dc=example,dc=org",
+            icons::Icon::Person,
+            3,
+        );
+        push_recent(
+            &mut recent,
+            "uid=a,dc=example,dc=org",
+            icons::Icon::Person,
+            3,
+        );
+        push_recent(
+            &mut recent,
+            "uid=c,dc=example,dc=org",
+            icons::Icon::Person,
+            3,
+        );
+        push_recent(
+            &mut recent,
+            "uid=d,dc=example,dc=org",
+            icons::Icon::Person,
+            3,
+        );
         assert_eq!(
-            recent,
+            recent.iter().map(|(dn, _)| dn.as_str()).collect::<Vec<_>>(),
             vec![
-                "uid=d,dc=example,dc=org".to_string(),
-                "uid=c,dc=example,dc=org".to_string(),
-                "uid=a,dc=example,dc=org".to_string(),
+                "uid=d,dc=example,dc=org",
+                "uid=c,dc=example,dc=org",
+                "uid=a,dc=example,dc=org",
             ]
         );
     }
@@ -727,6 +836,14 @@ mod tests {
     }
 
     #[test]
+    fn overlay_open_blocks_list_key_consume() {
+        assert!(list_keys_blocked(false, true));
+        assert!(list_keys_blocked(true, false));
+        assert!(list_keys_blocked(true, true));
+        assert!(!list_keys_blocked(false, false));
+    }
+
+    #[test]
     fn mode_switch_clears_focus() {
         let mut state = State {
             focus_index: Some(2),
@@ -748,5 +865,21 @@ mod tests {
         );
         assert_eq!(rdn_label("dc=example"), "dc=example");
         assert_eq!(rdn_label(""), "");
+    }
+
+    #[test]
+    fn tree_parent_and_first_child() {
+        let rows = vec![
+            row("dc=example,dc=org", "dc=example", 0),
+            row("ou=People,dc=example,dc=org", "ou=People", 1),
+            row("uid=a,ou=People,dc=example,dc=org", "uid=a", 2),
+            row("ou=Groups,dc=example,dc=org", "ou=Groups", 1),
+        ];
+        assert_eq!(first_child_index(&rows, 0), Some(1));
+        assert_eq!(first_child_index(&rows, 1), Some(2));
+        assert_eq!(first_child_index(&rows, 2), None);
+        assert_eq!(parent_index(&rows, 2), Some(1));
+        assert_eq!(parent_index(&rows, 1), Some(0));
+        assert_eq!(parent_index(&rows, 0), None);
     }
 }

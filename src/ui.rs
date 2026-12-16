@@ -1,12 +1,16 @@
 mod about;
 mod certificate_view;
 mod command_palette;
+mod draft_drawer;
 mod entry_view;
 #[cfg(debug_assertions)]
 pub mod evidence;
 mod icons;
+mod ldif_modal;
 mod output;
 mod schema_modal;
+mod shortcuts;
+mod shortcuts_modal;
 mod sidebar_view;
 mod theme;
 #[cfg(test)]
@@ -27,6 +31,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
 
@@ -95,6 +100,25 @@ impl StatusSeverity {
         }
     }
 }
+
+struct LogEntry {
+    time: String,
+    severity: StatusSeverity,
+    message: String,
+}
+
+fn format_log_time() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Wall-clock HH:MM:SS from epoch seconds (UTC). Avoids a chrono dependency.
+    let hours = (secs / 3600) % 24;
+    let mins = (secs / 60) % 60;
+    let secs = secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
+}
+
 fn current_certificate_failure(
     capture: &crate::tls_observer::Capture,
     now: i64,
@@ -138,9 +162,12 @@ pub struct Workspace {
     appearance: egui::ThemePreference,
     about_open: bool,
     palette_open: bool,
+    palette_focus_query: bool,
     palette_query: String,
     palette_selection: usize,
     schema_modal_open: bool,
+    shortcuts_modal_open: bool,
+    ldif_modal_open: bool,
     operation_log_open: bool,
     draft_drawer_open: bool,
     /// Show updater feedback in the header pill (menu check or in-pill retry).
@@ -213,7 +240,7 @@ pub struct Workspace {
     schema_filter: String,
     status: String,
     status_severity: StatusSeverity,
-    logs: VecDeque<String>,
+    logs: VecDeque<LogEntry>,
     smoke: Option<crate::smoke::SmokeCapture>,
     connection_screen_visible: bool,
     reset_connection_scroll: bool,
@@ -225,6 +252,55 @@ pub struct Workspace {
     rendered_rows: (usize, usize),
 }
 impl Workspace {
+    fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selection = 0;
+        self.palette_focus_query = true;
+    }
+
+    fn run_palette_command(&mut self, ctx: &egui::Context, command: command_palette::Command) {
+        match command {
+            command_palette::Command::Browse => {
+                self.sidebar.collapsed = false;
+                self.sidebar.set_mode(sidebar_view::SidebarMode::Browse);
+                self.tab = 0;
+            }
+            command_palette::Command::Search => {
+                self.sidebar.collapsed = false;
+                self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
+                self.tab = 0;
+            }
+            command_palette::Command::Schema => self.schema_modal_open = true,
+            command_palette::Command::Ldif => self.ldif_modal_open = true,
+            command_palette::Command::Connection => {
+                self.connection_popover_open = true;
+            }
+            command_palette::Command::Draft => {
+                self.draft_drawer_open = !self.draft_drawer_open;
+            }
+            command_palette::Command::OperationLog => {
+                self.operation_log_open = !self.operation_log_open;
+            }
+            command_palette::Command::Theme => {
+                self.appearance = if self.appearance == egui::ThemePreference::Dark {
+                    egui::ThemePreference::Light
+                } else {
+                    egui::ThemePreference::Dark
+                };
+                ctx.set_theme(self.appearance);
+                if let Some(path) = &self.path {
+                    let _ = crate::profiles::save_with_theme(
+                        path,
+                        &self.profiles,
+                        theme_name(self.appearance).as_deref(),
+                    );
+                }
+            }
+            command_palette::Command::About => self.about_open = true,
+        }
+    }
+
     #[allow(deprecated)]
     fn command_palette_window(&mut self, ctx: &egui::Context) {
         if !self.palette_open {
@@ -232,20 +308,24 @@ impl Workspace {
         }
         let mut chosen = None;
         let mut chosen_dn = None;
-        egui::Modal::new(egui::Id::new("command-palette")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
             ui.set_width(ctx.content_rect().width().min(600.0));
-            ui.add(
+            let response = ui.add(
                 egui::TextEdit::singleline(&mut self.palette_query)
                     .hint_text("Type a command or jump to a cached DN…")
                     .desired_width(f32::INFINITY),
             );
+            if self.palette_focus_query {
+                response.request_focus();
+                self.palette_focus_query = false;
+            }
             let query = self.palette_query.trim();
             let command_query = query.strip_prefix('>').unwrap_or(query).trim();
             let mut matches: Vec<_> = command_palette::COMMANDS
                 .iter()
-                .filter_map(|(command, name, key)| {
-                    command_palette::fuzzy_score(command_query, name)
-                        .map(|score| (*command, *name, *key, score))
+                .filter_map(|entry| {
+                    command_palette::fuzzy_score(command_query, entry.label)
+                        .map(|score| (entry.command, entry.label, entry.shortcut, score))
                 })
                 .collect();
             matches.sort_by_key(|(_, _, _, score)| std::cmp::Reverse(*score));
@@ -284,41 +364,59 @@ impl Workspace {
                     chosen = Some(None);
                 }
             } else {
-                self.palette_selection =
-                    self.palette_selection.min(matches.len().saturating_sub(1));
+                let shown_commands: Vec<_> = matches.iter().take(10).cloned().collect();
+                let shown_dns: Vec<_> = destinations.iter().take(8).cloned().collect();
+                let visible_len = shown_commands.len() + shown_dns.len();
+                if visible_len > 0 {
+                    self.palette_selection = self.palette_selection.min(visible_len - 1);
+                } else {
+                    self.palette_selection = 0;
+                }
                 egui::ScrollArea::vertical()
                     .max_height(320.0)
                     .show(ui, |ui| {
-                        for (index, (command, name, key, _)) in matches.iter().take(10).enumerate()
+                        for (index, (command, name, shortcut, _)) in
+                            shown_commands.iter().enumerate()
                         {
+                            let shortcut_label = shortcut
+                                .map(|s| ui.ctx().format_shortcut(&s))
+                                .unwrap_or_default();
+                            let label = if shortcut_label.is_empty() {
+                                (*name).to_string()
+                            } else {
+                                format!("{name}    {shortcut_label}")
+                            };
                             if ui
-                                .selectable_label(
-                                    self.palette_selection == index,
-                                    format!("{name}    {key}"),
-                                )
+                                .selectable_label(self.palette_selection == index, label)
                                 .clicked()
                             {
                                 chosen = Some(Some(*command));
                             }
                         }
-                        for dn in destinations.iter().take(8) {
+                        for (offset, dn) in shown_dns.iter().enumerate() {
+                            let index = shown_commands.len() + offset;
                             if ui
-                                .selectable_label(false, egui::RichText::new(dn).monospace())
+                                .selectable_label(
+                                    self.palette_selection == index,
+                                    egui::RichText::new(dn).monospace(),
+                                )
                                 .clicked()
                             {
                                 chosen_dn = Some(dn.clone());
                             }
                         }
                     });
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && visible_len > 0 {
+                    let index = self.palette_selection.min(visible_len - 1);
+                    if index < shown_commands.len() {
+                        chosen = Some(Some(shown_commands[index].0));
+                    } else if let Some(dn) = shown_dns.get(index - shown_commands.len()) {
+                        chosen_dn = Some(dn.clone());
+                    }
+                }
             }
             ui.separator();
             ui.small("↑ / ↓ navigate · Enter run · Esc close");
-            if ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && let Some((command, _, _, _)) =
-                    matches.get(self.palette_selection.min(matches.len().saturating_sub(1)))
-            {
-                chosen = Some(Some(*command));
-            }
         });
         if let Some(dn) = chosen_dn {
             self.palette_open = false;
@@ -338,43 +436,7 @@ impl Workspace {
         if let Some(action) = chosen {
             self.palette_open = false;
             match action {
-                Some(command_palette::Command::Browse) => {
-                    self.sidebar.collapsed = false;
-                    self.sidebar.set_mode(sidebar_view::SidebarMode::Browse);
-                    self.tab = 0;
-                }
-                Some(command_palette::Command::Search) => {
-                    self.sidebar.collapsed = false;
-                    self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
-                    self.tab = 0;
-                }
-                Some(command_palette::Command::Schema) => self.schema_modal_open = true,
-                Some(command_palette::Command::Ldif) => self.tab = 3,
-                Some(command_palette::Command::Connection) => {
-                    self.connection_popover_open = true;
-                }
-                Some(command_palette::Command::Draft) => {
-                    self.draft_drawer_open = !self.draft_drawer_open
-                }
-                Some(command_palette::Command::OperationLog) => {
-                    self.operation_log_open = !self.operation_log_open
-                }
-                Some(command_palette::Command::Theme) => {
-                    self.appearance = if self.appearance == egui::ThemePreference::Dark {
-                        egui::ThemePreference::Light
-                    } else {
-                        egui::ThemePreference::Dark
-                    };
-                    ctx.set_theme(self.appearance);
-                    if let Some(path) = &self.path {
-                        let _ = crate::profiles::save_with_theme(
-                            path,
-                            &self.profiles,
-                            theme_name(self.appearance).as_deref(),
-                        );
-                    }
-                }
-                Some(command_palette::Command::About) => self.about_open = true,
+                Some(command) => self.run_palette_command(ctx, command),
                 None => {
                     let query = self.palette_query.to_ascii_lowercase();
                     let target = self
@@ -522,7 +584,11 @@ impl Workspace {
             StatusSeverity::Info
         };
         let status = if let Some(msg) = &locked_notice {
-            logs.push_back(msg.clone());
+            logs.push_back(LogEntry {
+                time: format_log_time(),
+                severity: StatusSeverity::Warning,
+                message: msg.clone(),
+            });
             msg.clone()
         } else {
             status
@@ -538,9 +604,12 @@ impl Workspace {
             appearance,
             about_open: false,
             palette_open: false,
+            palette_focus_query: false,
             palette_query: String::new(),
             palette_selection: 0,
             schema_modal_open: false,
+            shortcuts_modal_open: false,
+            ldif_modal_open: false,
             operation_log_open: false,
             draft_drawer_open: false,
             update_feedback: false,
@@ -626,10 +695,125 @@ impl Workspace {
     fn note_sev(&mut self, severity: StatusSeverity, message: String) {
         self.status_severity = severity;
         self.status = message.clone();
-        self.logs.push_back(message);
+        self.logs.push_back(LogEntry {
+            time: format_log_time(),
+            severity,
+            message,
+        });
         while self.logs.len() > 100 {
             self.logs.pop_front();
         }
+    }
+
+    fn any_overlay_open(&self) -> bool {
+        self.palette_open
+            || self.connection_popover_open
+            || self.schema_modal_open
+            || self.ldif_modal_open
+            || self.shortcuts_modal_open
+            || self.about_open
+            || self.certificate_viewer.is_some()
+            || self.preview
+            || self.tls_panel_open
+    }
+
+    /// Close the topmost overlay. Returns true when Esc was consumed.
+    fn close_top_overlay(&mut self) -> bool {
+        if self.about_open {
+            self.about_open = false;
+            return true;
+        }
+        if self.certificate_viewer.is_some() {
+            self.certificate_viewer = None;
+            return true;
+        }
+        if self.preview {
+            self.preview = false;
+            self.destructive_confirmed = false;
+            return true;
+        }
+        if self.shortcuts_modal_open {
+            self.shortcuts_modal_open = false;
+            return true;
+        }
+        if self.ldif_modal_open {
+            self.ldif_modal_open = false;
+            return true;
+        }
+        if self.schema_modal_open {
+            self.schema_modal_open = false;
+            return true;
+        }
+        if self.palette_open {
+            self.palette_open = false;
+            return true;
+        }
+        if self.connection_popover_open {
+            self.connection_popover_open = false;
+            return true;
+        }
+        if self.tls_panel_open {
+            self.tls_panel_open = false;
+            return true;
+        }
+        false
+    }
+
+    fn attr_change_name(change: &AttributeChange) -> &str {
+        match change {
+            AttributeChange::Add(name, _)
+            | AttributeChange::Replace(name, _)
+            | AttributeChange::Delete(name, _) => name,
+        }
+    }
+
+    fn stage_change(&mut self, change: Change) -> bool {
+        let dn = change.dn().to_string();
+        if self.pending.is_empty() {
+            self.pending = vec![change];
+            self.expected = self.selected.clone().filter(|entry| entry.dn == dn);
+            self.preview = false;
+            self.draft_drawer_open = true;
+            self.destructive_confirmed = false;
+            return true;
+        }
+        if self.pending.iter().any(|pending| pending.dn() != dn) {
+            self.warn("Apply or discard the current draft first".into());
+            return false;
+        }
+        match change {
+            Change::Modify {
+                dn: change_dn,
+                changes: new_changes,
+            } => {
+                if let Some(Change::Modify { changes, .. }) = self.pending.iter_mut().find(
+                    |pending| matches!(pending, Change::Modify { dn, .. } if *dn == change_dn),
+                ) {
+                    for new_change in new_changes {
+                        let name = Self::attr_change_name(&new_change);
+                        if let Some(index) = changes.iter().position(|existing| {
+                            Self::attr_change_name(existing).eq_ignore_ascii_case(name)
+                        }) {
+                            changes[index] = new_change;
+                        } else {
+                            changes.push(new_change);
+                        }
+                    }
+                } else {
+                    self.pending.push(Change::Modify {
+                        dn: change_dn,
+                        changes: new_changes,
+                    });
+                }
+            }
+            other => {
+                self.pending = vec![other];
+            }
+        }
+        self.preview = false;
+        self.draft_drawer_open = true;
+        self.destructive_confirmed = false;
+        true
     }
     fn send(&mut self, request: Request) {
         #[cfg(debug_assertions)]
@@ -1307,161 +1491,132 @@ impl Workspace {
         }
     }
     fn connected_status_bar(&mut self, ui: &mut egui::Ui) {
-        let hostname_skipped = self.profile.tls_skip_hostname_verification;
-        let (tls_icon, tls_label, tls_color) = if hostname_skipped {
-            (
-                icons::Icon::Warning,
-                "Hostname check skipped",
-                theme::colors(ui).warning,
-            )
-        } else {
-            (
-                icons::Icon::TlsVerified,
-                "TLS verified",
-                theme::colors(ui).accent,
-            )
-        };
-        let identity = if self.profile.bind_dn.is_empty() {
-            "Anonymous"
-        } else {
-            self.profile.bind_dn.as_str()
-        };
-        let hover = format!(
-            "{}\n{}\nIdentity: {}",
-            self.profile.name, self.profile.endpoint, identity
-        );
+        // Single status line via security_lock (Connected · TLS / warning / failure).
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&self.profile.name)
-                        .strong()
-                        .color(theme::colors(ui).text),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&hover);
-            ui.label(
-                egui::RichText::new(tls_icon.text(tls_label))
-                    .color(tls_color)
-                    .small(),
-            )
-            .on_hover_text(&hover);
             self.security_lock(ui);
-        });
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy).clicked() {
-                    self.disconnect();
-                }
-                let toggle_label = if self.connection_details_open {
-                    "Hide connection"
-                } else {
-                    "Connection settings"
-                };
-                if ui
-                    .toggle_value(&mut self.connection_details_open, toggle_label)
-                    .on_hover_text(
-                        "Show or hide connection settings. The Directory tree uses the remaining sidebar height while this is collapsed.",
-                    )
-                    .changed()
-                    && self.connection_details_open
-                {
-                    self.reset_connection_scroll = true;
-                }
-            });
         });
         self.connection_screen_visible = true;
     }
-    fn profile_form(&mut self, ui: &mut egui::Ui) {
-        if self.connected {
-            self.connected_status_bar(ui);
-            if self.connection_details_open {
-                ui.add_space(4.0);
-                ui.small("Disconnect before switching profile or changing server identity.");
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(false, |ui| {
-                        egui::ComboBox::from_id_salt("saved-servers-connected")
-                            .width((ui.available_width() - 65.0).max(100.0))
-                            .selected_text(&self.profile.name)
-                            .show_ui(ui, |ui| {
-                                for p in &self.profiles {
-                                    let _ = ui.selectable_label(p.id == self.profile.id, &p.name);
-                                }
-                            })
-                            .response
-                            .on_hover_text("Saved server profiles. Disconnect before switching.");
-                        let _ = ui
-                            .button("New")
-                            .on_hover_text("Disconnect before creating a new profile");
-                    });
-                });
-                ui.add(
-                    egui::Label::new(egui::RichText::new(&self.profile.endpoint).monospace())
-                        .truncate(),
-                )
-                .on_hover_text(&self.profile.endpoint);
-                let identity = if self.profile.bind_dn.is_empty() {
-                    "Anonymous"
-                } else {
-                    self.profile.bind_dn.as_str()
-                };
-                ui.add(egui::Label::new(identity).truncate())
-                    .on_hover_text(identity);
-                // Size expanded settings from remaining sidebar height (min 120, soft 420).
-                let settings_height = (ui.available_height() - 48.0).clamp(120.0, 420.0);
-                let mut area = egui::ScrollArea::vertical()
-                    .id_salt("connection-settings")
-                    .max_height(settings_height);
-                if self.reset_connection_scroll {
-                    area = area.vertical_scroll_offset(0.0);
-                }
-                area.show(ui, |ui| self.connection_fields(ui));
-                self.reset_connection_scroll = false;
-            }
-            if self.has_unsaved_profile_edits() {
-                ui.small(
-                    "Unsaved profile edits — click Save profile to keep changes across restarts.",
-                );
-            }
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Save profile"))
-                .clicked()
-            {
-                self.save_profile();
-            }
-        } else {
-            let heading = ui.label(egui::RichText::new("Connection").size(16.0).strong());
-            self.connection_screen_visible = ui.is_rect_visible(heading.rect);
-            let mut choice = None;
+
+    fn connection_modal(&mut self, ctx: &egui::Context) {
+        if !self.connection_popover_open {
+            return;
+        }
+        let mut open = self.connection_popover_open;
+        let response = egui::Modal::new(egui::Id::unique("connection-modal")).show(ctx, |ui| {
+            ui.set_width(480.0);
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    egui::ComboBox::from_id_salt("saved-servers")
-                        .width((ui.available_width() - 65.0).max(100.0))
-                        .selected_text(&self.profile.name)
-                        .show_ui(ui, |ui| {
-                            for p in &self.profiles {
-                                if ui
-                                    .selectable_label(p.id == self.profile.id, &p.name)
-                                    .clicked()
-                                {
-                                    choice = Some(p.clone());
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Saved server profiles.");
-                    if ui
-                        .button("New")
-                        .on_hover_text("New server profile")
-                        .clicked()
-                    {
-                        choice = Some(Profile::default());
+                ui.heading("Connection");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Close").clicked() {
+                        open = false;
                     }
                 });
             });
-            if let Some(p) = choice {
-                self.select_profile(p);
+            ui.separator();
+            self.profile_form(ui);
+        });
+        if response.should_close() {
+            open = false;
+        }
+        self.connection_popover_open = open;
+    }
+
+    fn profile_form(&mut self, ui: &mut egui::Ui) {
+        let mut choice = None;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!self.connected && !self.busy, |ui| {
+                egui::ComboBox::from_id_salt("saved-servers")
+                    .width((ui.available_width() - 65.0).max(100.0))
+                    .selected_text(&self.profile.name)
+                    .show_ui(ui, |ui| {
+                        for p in &self.profiles {
+                            if ui
+                                .selectable_label(p.id == self.profile.id, &p.name)
+                                .clicked()
+                            {
+                                choice = Some(p.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(if self.connected {
+                        "Disconnect before switching profile."
+                    } else {
+                        "Saved server profiles."
+                    });
+                if ui
+                    .button("New")
+                    .on_hover_text(if self.connected {
+                        "Disconnect before creating a new profile"
+                    } else {
+                        "New server profile"
+                    })
+                    .clicked()
+                {
+                    choice = Some(Profile::default());
+                }
+            });
+        });
+        if let Some(p) = choice {
+            self.select_profile(p);
+        }
+
+        if self.connected {
+            self.connected_status_bar(ui);
+            egui::Grid::new("connection-details")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.small("Endpoint");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&self.profile.endpoint).monospace())
+                            .truncate(),
+                    );
+                    ui.end_row();
+                    ui.small("Identity");
+                    let identity = if self.profile.bind_dn.is_empty() {
+                        "Anonymous"
+                    } else {
+                        self.profile.bind_dn.as_str()
+                    };
+                    ui.add(egui::Label::new(identity).truncate());
+                    ui.end_row();
+                    ui.small("Base DN");
+                    ui.add(egui::Label::new(&self.profile.base_dn).truncate());
+                    ui.end_row();
+                });
+            if self.has_unsaved_profile_edits() {
+                ui.small("Unsaved profile edits — click Save to keep changes across restarts.");
             }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let is_saved_profile = self.profiles.iter().any(|p| p.id == self.profile.id);
+                if is_saved_profile
+                    && ui
+                        .add_enabled(!self.busy, egui::Button::new("Delete"))
+                        .clicked()
+                {
+                    self.confirm_delete_profile = true;
+                    self.delete_profile_credential = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy)
+                        .clicked()
+                    {
+                        self.disconnect();
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        self.save_profile();
+                    }
+                });
+            });
+        } else {
+            let heading = ui.label(egui::RichText::new("Sign in").strong());
+            self.connection_screen_visible = ui.is_rect_visible(heading.rect);
             if self
                 .tls_capture
                 .as_ref()
@@ -1477,7 +1632,7 @@ impl Workspace {
             }
             let mut area = egui::ScrollArea::vertical()
                 .id_salt("connection-fields")
-                .max_height((ui.available_height() - 185.0).max(100.0));
+                .max_height(360.0);
             if self.reset_connection_scroll {
                 area = area.vertical_scroll_offset(0.0);
             }
@@ -1485,55 +1640,57 @@ impl Workspace {
             self.reset_connection_scroll = false;
             ui.add_space(4.0);
             if self.has_unsaved_profile_edits() {
-                ui.small(
-                    "Unsaved profile edits — click Save profile to keep changes across restarts.",
-                );
+                ui.small("Unsaved profile edits — click Save to keep changes across restarts.");
             }
             let is_saved_profile = self.profiles.iter().any(|p| p.id == self.profile.id);
-            ui.horizontal_wrapped(|ui| {
-                let connect = theme::primary(ui, &icons::Icon::Connect.text("Connect"), !self.busy);
-                connect.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, !self.busy, "Connect")
-                });
-                self.connection_screen_visible &= ui.is_rect_visible(connect.rect);
-                if connect.clicked() {
-                    self.connect();
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Save profile"))
-                    .clicked()
-                {
-                    self.save_profile();
-                }
+            ui.horizontal(|ui| {
                 if is_saved_profile
                     && ui
-                        .add_enabled(!self.busy, egui::Button::new("Delete profile"))
+                        .add_enabled(!self.busy, egui::Button::new("Delete"))
                         .clicked()
                 {
                     self.confirm_delete_profile = true;
                     self.delete_profile_credential = true;
                 }
-            });
-            if self.confirm_delete_profile && is_saved_profile {
-                ui.add_space(4.0);
-                let has_target_bind_dn = !self.credential_target_profile().bind_dn.is_empty();
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    if has_target_bind_dn && self.credential_storage.is_ok() {
-                        ui.checkbox(
-                            &mut self.delete_profile_credential,
-                            "Also remove saved password from OS keychain",
-                        );
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Confirm delete profile").clicked() {
-                            self.delete_profile(self.delete_profile_credential);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.confirm_delete_profile = false;
-                        }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let connect =
+                        theme::primary(ui, &icons::Icon::Connect.text("Connect"), !self.busy);
+                    connect.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, !self.busy, "Connect")
                     });
+                    self.connection_screen_visible &= ui.is_rect_visible(connect.rect);
+                    if connect.clicked() {
+                        self.connect();
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        self.save_profile();
+                    }
                 });
-            }
+            });
+        }
+        let is_saved_profile = self.profiles.iter().any(|p| p.id == self.profile.id);
+        if self.confirm_delete_profile && is_saved_profile {
+            ui.add_space(4.0);
+            let has_target_bind_dn = !self.credential_target_profile().bind_dn.is_empty();
+            ui.add_enabled_ui(!self.busy, |ui| {
+                if has_target_bind_dn && self.credential_storage.is_ok() {
+                    ui.checkbox(
+                        &mut self.delete_profile_credential,
+                        "Also remove saved password from OS keychain",
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Confirm delete profile").clicked() {
+                        self.delete_profile(self.delete_profile_credential);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete_profile = false;
+                    }
+                });
+            });
         }
     }
     fn proto1_sidebar(&mut self, ui: &mut egui::Ui) {
@@ -1557,6 +1714,7 @@ impl Workspace {
             .as_deref()
             .or_else(|| self.selected.as_ref().map(|e| e.dn.as_str()));
         let mut painted_browse = 0usize;
+        let overlay_open = self.any_overlay_open();
         let actions = {
             let data = sidebar_view::Data {
                 busy: self.busy,
@@ -1575,6 +1733,7 @@ impl Workspace {
                 } else {
                     Some(filter_error.as_str())
                 },
+                overlay_open,
                 painted_browse: Some(&mut painted_browse),
             };
             sidebar_view::show(ui, &mut self.sidebar, data)
@@ -1599,7 +1758,7 @@ impl Workspace {
                         label: rdn_label(&dn).to_string(),
                         depth: row.depth,
                         icon: row.icon,
-                        expandable: true,
+                        expandable: count.map(|n| n > 0).unwrap_or(true),
                         expanded,
                         child_hint: count,
                     });
@@ -1633,20 +1792,16 @@ impl Workspace {
     fn apply_sidebar_action(&mut self, action: sidebar_view::Action) {
         match action {
             sidebar_view::Action::ToggleCollapse => {}
-            sidebar_view::Action::OpenCommands => {
-                self.palette_open = true;
-                self.palette_query.clear();
-                self.palette_selection = 0;
-            }
+            sidebar_view::Action::OpenCommands => self.open_palette(),
             sidebar_view::Action::NewEntry => {
-                self.tab = 3;
+                self.ldif_modal_open = true;
                 self.note("Draft a new entry as LDIF add, then Preview".into());
             }
             sidebar_view::Action::ImportLdif => {
-                self.tab = 3;
+                self.ldif_modal_open = true;
             }
             sidebar_view::Action::ExportSubtree => {
-                self.tab = 3;
+                self.ldif_modal_open = true;
                 self.note("Use LDIF export for the selected entry or search results".into());
             }
             sidebar_view::Action::Select(id) => {
@@ -1655,7 +1810,13 @@ impl Workspace {
                 } else if id.starts_with("notice:") {
                     // informational row
                 } else {
-                    self.sidebar.remember(&id);
+                    let icon = self
+                        .sidebar_browse_rows()
+                        .into_iter()
+                        .find(|row| row.id == id)
+                        .map(|row| row.icon)
+                        .unwrap_or_else(|| icons::node_icon(&[], &id));
+                    self.sidebar.remember(&id, icon);
                     self.entry_inspector.cancel_edit();
                     self.send(Request::Read(id));
                     self.tab = 0;
@@ -1875,20 +2036,21 @@ impl Workspace {
             }
             entry_view::Action::CopyText(text) => ctx.copy_text(text),
             entry_view::Action::Stage(change) => {
-                let dn = change.dn().to_string();
-                self.pending = vec![change];
-                self.expected = self.selected.clone().filter(|e| e.dn == dn);
-                self.preview = false;
-                self.draft_drawer_open = true;
-                self.destructive_confirmed = false;
+                let _ = self.stage_change(change);
             }
             entry_view::Action::DeleteEntry => {
                 if let Some(entry) = self.selected.clone() {
-                    self.pending = vec![Change::Delete(entry.dn.clone())];
-                    self.expected = Some(entry);
-                    self.preview = false;
-                    self.draft_drawer_open = true;
-                    self.destructive_confirmed = false;
+                    if !self.pending.is_empty()
+                        && self.pending.iter().any(|change| change.dn() != entry.dn)
+                    {
+                        self.warn("Apply or discard the current draft first".into());
+                    } else {
+                        self.pending = vec![Change::Delete(entry.dn.clone())];
+                        self.expected = Some(entry);
+                        self.preview = false;
+                        self.draft_drawer_open = true;
+                        self.destructive_confirmed = false;
+                    }
                 }
             }
             entry_view::Action::OpenCertificate { attribute, index } => {
@@ -1898,7 +2060,7 @@ impl Workspace {
                 }
             }
             entry_view::Action::SelectDn(dn) => {
-                self.sidebar.remember(&dn);
+                self.sidebar.remember(&dn, icons::node_icon(&[], &dn));
                 self.entry_inspector.cancel_edit();
                 self.send(Request::Read(dn));
             }
@@ -2781,36 +2943,26 @@ fn theme_name(preference: egui::ThemePreference) -> Option<String> {
 }
 impl Workspace {
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.about_open {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.close_top_overlay() {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             return;
         }
-        if self.certificate_viewer.is_some() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.certificate_viewer = None;
-            }
-            return;
+
+        let overlay = self.any_overlay_open();
+        let wants_text = ctx.egui_wants_keyboard_input();
+        let editing_entry = self.entry_inspector.inline.is_some() || self.entry_inspector.adding;
+
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::COMMAND_PALETTE)) {
+            self.open_palette();
         }
-        if self.preview {
-            return;
-        }
-        if self.schema_modal_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.schema_modal_open = false;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
-            self.palette_open = true;
-            self.palette_query.clear();
-            self.palette_selection = 0;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::OPERATION_LOG)) {
             self.operation_log_open = !self.operation_log_open;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::DRAFT)) {
             self.draft_drawer_open = !self.draft_drawer_open;
         }
+
         if self.palette_open {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.palette_open = false;
-            }
             if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                 self.palette_selection = self.palette_selection.saturating_add(1);
             }
@@ -2819,7 +2971,12 @@ impl Workspace {
             }
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+
+        if overlay {
+            return;
+        }
+
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::FOCUS_FILTER)) {
             self.sidebar.collapsed = false;
             if self.sidebar.mode == sidebar_view::SidebarMode::Search {
                 self.sidebar.focus_search_filter = true;
@@ -2827,36 +2984,37 @@ impl Workspace {
                 self.sidebar.focus_filter = true;
             }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Slash)) && !ctx.egui_wants_keyboard_input() {
+        if !wants_text && ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
             self.sidebar.collapsed = false;
-            self.sidebar.focus_filter = true;
+            if self.sidebar.mode == sidebar_view::SidebarMode::Search {
+                self.sidebar.focus_search_filter = true;
+            } else {
+                self.sidebar.focus_filter = true;
+            }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::SIDEBAR)) {
             self.sidebar.toggle_collapsed();
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::CONNECTION)) {
             self.connection_popover_open = true;
             if !self.connected && !self.busy {
                 ctx.memory_mut(|m| m.request_focus(egui::Id::unique("connection-endpoint")));
             }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::BROWSE)) {
             self.sidebar.collapsed = false;
             self.sidebar.set_mode(sidebar_view::SidebarMode::Browse);
             self.tab = 0;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::SEARCH)) {
             self.sidebar.collapsed = false;
             self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
             self.tab = 0;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)) {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::SCHEMA)) {
             self.schema_modal_open = true;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num4)) {
-            self.tab = 3;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+        if !editing_entry && ctx.input_mut(|i| i.consume_shortcut(&shortcuts::STAGE_OR_SEARCH)) {
             let search_here =
                 self.connected && self.sidebar.mode == sidebar_view::SidebarMode::Search;
             if search_here {
@@ -2865,7 +3023,22 @@ impl Workspace {
                 self.connect();
             }
         }
-        if self.active_page.is_some()
+        if !wants_text && !overlay {
+            if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+                self.entry_inspector.toggle_view();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::A))
+                && self.entry_inspector.view == entry_view::ViewMode::Table
+            {
+                self.entry_inspector.adding = true;
+                self.entry_inspector.inline = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Questionmark)) {
+                self.shortcuts_modal_open = true;
+            }
+        }
+        if !overlay
+            && self.active_page.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.cancel_page();
@@ -3021,32 +3194,54 @@ impl Workspace {
                         ui.label(egui::RichText::new("Workbench").color(palette.muted));
                     }
                     let connection_label = if self.connected {
-                        let tls = if self.profile.tls_skip_hostname_verification {
-                            "⚠ hostname check skipped"
+                        if self.profile.tls_skip_hostname_verification {
+                            format!(
+                                "{}  {} · hostname check skipped",
+                                icons::Icon::Warning.glyph(),
+                                self.profile.name
+                            )
                         } else {
-                            "· TLS verified"
-                        };
-                        format!("● {} {tls}", self.profile.name)
+                            format!(
+                                "{}  {} · TLS verified",
+                                icons::Icon::TlsVerified.glyph(),
+                                self.profile.name
+                            )
+                        }
                     } else {
-                        "○ Connect".to_owned()
+                        icons::Icon::Connect.text("Connect")
                     };
                     if ui
-                        .button(connection_label)
+                        .add(egui::Button::new(&connection_label))
                         .on_hover_text("Connection and TLS settings")
                         .clicked()
                     {
                         self.connection_popover_open = !self.connection_popover_open;
                     }
-                    if ui.button("Ω Schema  ⌘3").clicked() {
+                    if ui
+                        .button(format!(
+                            "{}  {}",
+                            icons::Icon::Schema.text("Schema"),
+                            ctx.format_shortcut(&shortcuts::SCHEMA)
+                        ))
+                        .clicked()
+                    {
                         self.schema_modal_open = true;
                     }
-                    if ui.button("Search / command  ⌘K").clicked() {
-                        self.palette_open = true;
-                        self.palette_query.clear();
-                        self.palette_selection = 0;
+                    if ui
+                        .button(format!(
+                            "Search / command  {}",
+                            ctx.format_shortcut(&shortcuts::COMMAND_PALETTE)
+                        ))
+                        .clicked()
+                    {
+                        self.open_palette();
                     }
                     if ui
-                        .button(format!("Draft · {}  ⌘D", self.pending.len()))
+                        .button(format!(
+                            "Draft · {}  {}",
+                            self.pending.len(),
+                            ctx.format_shortcut(&shortcuts::DRAFT)
+                        ))
                         .clicked()
                     {
                         self.draft_drawer_open = !self.draft_drawer_open;
@@ -3091,21 +3286,9 @@ impl Workspace {
                                 );
                             }
                         }
-                        ui.menu_button("Shortcuts", |ui| {
-                            for line in [
-                                "Cmd/Ctrl+L · connection endpoint",
-                                "Cmd/Ctrl+F · search filter",
-                                "Cmd/Ctrl+1 · Browse · Cmd/Ctrl+2 · Search",
-                                "Cmd/Ctrl+3 · Schema · Cmd/Ctrl+4 · LDIF",
-                                "Cmd/Ctrl+Enter · connect / run search",
-                                "Esc · cancel search / close review",
-                                "Tab / Shift+Tab · move focus",
-                                "Tree arrows · move / expand / collapse",
-                                "Enter / Space · activate focused control",
-                            ] {
-                                ui.label(line);
-                            }
-                        });
+                        if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
+                            self.shortcuts_modal_open = true;
+                        }
                     });
                 });
             });
@@ -3128,164 +3311,153 @@ impl Workspace {
                         self.status
                     );
                     let color = severity.color(ui);
+                    ui.label(egui::RichText::new(&status_text).color(color))
+                        .on_hover_text(&self.status);
+                    ui.small(format!("{} entries", self.logs.len()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(
-                                self.active_page.is_some(),
-                                egui::Button::new("Cancel search"),
+                            .selectable_label(
+                                self.operation_log_open,
+                                format!(
+                                    "Operation log  {}",
+                                    ctx.format_shortcut(&shortcuts::OPERATION_LOG)
+                                ),
                             )
                             .clicked()
                         {
-                            self.cancel_page();
+                            self.operation_log_open = !self.operation_log_open;
                         }
-                        let width = ui.available_width().max(80.0);
-                        ui.add_sized(
-                            [width, 24.0],
-                            egui::Label::new(egui::RichText::new(&status_text).color(color))
-                                .truncate(),
-                        )
-                        .on_hover_text(&self.status);
-                    });
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            self.operation_log_open,
-                            format!("Operation log · {}  ⌘J", self.logs.len()),
-                        )
-                        .clicked()
-                    {
-                        self.operation_log_open = !self.operation_log_open;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.draft_drawer_open,
-                            format!("Draft · {}  ⌘D", self.pending.len()),
-                        )
-                        .clicked()
-                    {
-                        self.draft_drawer_open = !self.draft_drawer_open;
-                    }
-                });
-                if self.operation_log_open {
-                    ui.horizontal(|ui| {
-                        if icons::button(ui, icons::Icon::Copy, "Copy log", !self.logs.is_empty())
+                        if icons::button(ui, icons::Icon::Copy, "Copy", !self.logs.is_empty())
                             .clicked()
                         {
-                            let joined: Vec<&str> = self.logs.iter().map(String::as_str).collect();
+                            let joined: Vec<String> = self
+                                .logs
+                                .iter()
+                                .map(|entry| {
+                                    format!(
+                                        "{} {}{}",
+                                        entry.time,
+                                        entry.severity.prefix(),
+                                        entry.message
+                                    )
+                                })
+                                .collect();
                             ui.ctx().copy_text(joined.join("\n"));
                         }
-                        ui.small(format!("{} entries", self.logs.len()));
+                        if self.active_page.is_some() && ui.button("Cancel search").clicked() {
+                            self.cancel_page();
+                        }
+                    });
+                });
+            });
+        if self.operation_log_open {
+            egui::Panel::bottom("oplog")
+                .resizable(true)
+                .default_size(210.0)
+                .min_size(120.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Operation log");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                self.operation_log_open = false;
+                            }
+                        });
                     });
                     egui::ScrollArea::vertical()
                         .id_salt("operation-log-drawer")
-                        .max_height(130.0)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
                         .show(ui, |ui| {
-                            for line in self.logs.iter().rev() {
-                                ui.add(egui::Label::new(line).selectable(true));
+                            for entry in &self.logs {
+                                let line = format!(
+                                    "{}  {}{}",
+                                    entry.time,
+                                    entry.severity.prefix(),
+                                    entry.message
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .color(entry.severity.color(ui)),
+                                    )
+                                    .selectable(true),
+                                );
                             }
                         });
-                }
-                if self.draft_drawer_open {
-                    egui::ScrollArea::vertical()
-                        .id_salt("draft-diff-drawer")
-                        .max_height(190.0)
-                        .show(ui, |ui| {
-                            if self.pending.is_empty() {
-                                ui.label("No staged changes.");
-                            } else {
-                                for change in &self.pending {
-                                    match change {
-                                        Change::Add(entry) => {
-                                            ui.colored_label(palette.accent, "ADD");
-                                            ui.label(egui::RichText::new(&entry.dn).monospace());
-                                        }
-                                        Change::Delete(dn) => {
-                                            ui.colored_label(palette.error, "DELETE");
-                                            ui.label(egui::RichText::new(dn).monospace());
-                                        }
-                                        Change::Modify { dn, changes } => {
-                                            ui.colored_label(palette.warning, "MODIFY");
-                                            ui.label(egui::RichText::new(dn).monospace());
-                                            for change in changes {
-                                                let (label, name, values) = match change {
-                                                    AttributeChange::Add(name, values) => {
-                                                        ("+", name, values)
-                                                    }
-                                                    AttributeChange::Replace(name, values) => {
-                                                        ("~", name, values)
-                                                    }
-                                                    AttributeChange::Delete(name, values) => {
-                                                        ("−", name, values)
-                                                    }
-                                                };
-                                                ui.label(format!("{label} {name}"));
-                                                if let Some(before) = self
-                                                    .expected
-                                                    .as_ref()
-                                                    .filter(|entry| entry.dn == *dn)
-                                                    .and_then(|entry| {
-                                                        entry.attrs.iter().find(|(attribute, _)| {
-                                                            attribute.eq_ignore_ascii_case(name)
-                                                        })
-                                                    })
-                                                {
-                                                    for value in before.1 {
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "− {}",
-                                                                attribute_display(name, value)
-                                                            ))
-                                                            .monospace(),
-                                                        );
-                                                    }
-                                                }
-                                                for value in values {
-                                                    ui.label(
-                                                        egui::RichText::new(format!(
-                                                            "+ {}",
-                                                            attribute_display(name, value)
-                                                        ))
-                                                        .monospace(),
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                    ui.separator();
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui.button("Review and apply…").clicked() {
-                                        self.preview = true;
-                                        self.discard_draft_armed = false;
-                                    }
-                                    let discard = if self.discard_draft_armed {
-                                        if ui.button(format!("Confirm discard {} writes", self.pending.len())).clicked() {
-                                            Some(DiscardClick::Confirm)
-                                        } else if ui.button("Keep draft").clicked() {
-                                            Some(DiscardClick::Keep)
-                                        } else { None }
-                                    } else if ui.button("Discard draft").clicked() {
-                                        Some(DiscardClick::Discard)
-                                    } else { None };
-                                    if let Some(click) = discard {
-                                        let (armed, clear) = apply_discard_draft(self.discard_draft_armed, self.pending.len(), click);
-                                        self.discard_draft_armed = armed;
-                                        if clear {
-                                            self.pending.clear();
-                                            self.expected = None;
-                                            self.destructive_confirmed = false;
-                                        }
-                                    }
-                                    ui.small(format!("Target profile: {}", self.profile.name));
-                                });
-                                if self.pending.iter().any(|change| matches!(change, Change::Delete(_))) {
-                                    ui.colored_label(palette.error, "Contains deletes · the review dialog requires explicit confirmation.");
+                });
+        }
+        if self.draft_drawer_open {
+            egui::Panel::right("draft")
+                .default_size(380.0)
+                .min_size(260.0)
+                .resizable(true)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .inner_margin(egui::Margin::symmetric(14, 12)),
+                )
+                .show(ui, |ui| {
+                    let actions = draft_drawer::show(
+                        ui,
+                        draft_drawer::Data {
+                            pending: &self.pending,
+                            expected: self.expected.as_ref(),
+                            profile_name: &self.profile.name,
+                            discard_armed: self.discard_draft_armed,
+                            attribute_display,
+                        },
+                    );
+                    for action in actions {
+                        match action {
+                            draft_drawer::Action::ReviewApply => {
+                                self.preview = true;
+                                self.discard_draft_armed = false;
+                            }
+                            draft_drawer::Action::Discard => {
+                                let (armed, clear) = apply_discard_draft(
+                                    self.discard_draft_armed,
+                                    self.pending.len(),
+                                    DiscardClick::Discard,
+                                );
+                                self.discard_draft_armed = armed;
+                                if clear {
+                                    self.pending.clear();
+                                    self.expected = None;
+                                    self.destructive_confirmed = false;
                                 }
                             }
-                        });
-                }
-            });
+                            draft_drawer::Action::ConfirmDiscard => {
+                                let (armed, clear) = apply_discard_draft(
+                                    self.discard_draft_armed,
+                                    self.pending.len(),
+                                    DiscardClick::Confirm,
+                                );
+                                self.discard_draft_armed = armed;
+                                if clear {
+                                    self.pending.clear();
+                                    self.expected = None;
+                                    self.destructive_confirmed = false;
+                                }
+                            }
+                            draft_drawer::Action::KeepDraft => {
+                                let (armed, _) = apply_discard_draft(
+                                    self.discard_draft_armed,
+                                    self.pending.len(),
+                                    DiscardClick::Keep,
+                                );
+                                self.discard_draft_armed = armed;
+                            }
+                        }
+                    }
+                });
+        }
         let sidebar_width = if self.sidebar.collapsed {
             52.0
         } else {
@@ -3305,52 +3477,25 @@ impl Workspace {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.background).inner_margin(18))
             .show(ui, |ui| {
-                // Browse/Search live in the sidebar; the workspace holds Entry or LDIF.
-                ui.horizontal_wrapped(|ui| {
-                    for (tab, icon, name, tip) in [
-                        (0, icons::Icon::Entry, "Entry", "Entry (Cmd/Ctrl+1)"),
-                        (3, icons::Icon::Ldif, "LDIF", "LDIF (Cmd/Ctrl+4)"),
-                    ]
-                    .into_iter()
-                    {
-                        let selected = self.tab == tab;
-                        let response = ui
-                            .selectable_value(&mut self.tab, tab, icon.text(name))
-                            .on_hover_text(tip);
-                        response.widget_info(move || {
-                            egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name)
-                        });
-                    }
-                });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                if self.tab == 3 {
-                    egui::ScrollArea::vertical()
-                        .id_salt("workspace-ldif")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| self.transfer_view(ui));
-                } else {
-                    self.entry_view(ui);
-                }
+                self.entry_view(ui);
             });
         self.preview_window(&ctx);
         self.command_palette_window(&ctx);
-        if self.connection_popover_open {
-            let mut open = self.connection_popover_open;
-            egui::Window::new("Connection")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(true)
-                .default_width(440.0)
-                .default_height(560.0)
-                .show(&ctx, |ui| self.profile_form(ui));
-            self.connection_popover_open = open;
-        }
+        self.connection_modal(&ctx);
         if self.schema_modal_open {
             let mut open = self.schema_modal_open;
             schema_modal::show(&ctx, &mut open, |ui| self.schema_view(ui));
             self.schema_modal_open = open;
+        }
+        if self.ldif_modal_open {
+            let mut open = self.ldif_modal_open;
+            ldif_modal::show(&ctx, &mut open, |ui| self.transfer_view(ui));
+            self.ldif_modal_open = open;
+        }
+        {
+            let mut open = self.shortcuts_modal_open;
+            shortcuts_modal::show(&ctx, &mut open);
+            self.shortcuts_modal_open = open;
         }
         self.tls_panel(&ctx);
         if let Some(viewer) = &mut self.certificate_viewer
@@ -3694,7 +3839,7 @@ mod tests {
             } else {
                 "Anonymous access"
             }));
-            assert!(painted.contains("No certificates"));
+            assert!(!painted.contains("No certificates"));
             assert!(!painted.contains("synthetic-hidden"));
         }
         w.pending_read = Some("ou=Loading,dc=example,dc=test".into());
@@ -3986,7 +4131,7 @@ mod tests {
         );
         assert!(!w.busy);
         assert_eq!(
-            w.logs.back().map(String::as_str),
+            w.logs.back().map(|entry| entry.message.as_str()),
             Some(crate::directory::BLANK_BIND_DN_WITH_PASSWORD)
         );
         // A saved password that would be used is refused the same way.
@@ -4017,8 +4162,10 @@ mod tests {
         key(&ctx, &mut w, egui::Key::Num2, egui::Modifiers::COMMAND);
         assert_eq!(w.sidebar.mode, sidebar_view::SidebarMode::Search);
         assert_eq!(w.tab, 0);
+        // Cmd+4 must not switch to an LDIF tab (LDIF is a modal now).
         key(&ctx, &mut w, egui::Key::Num4, egui::Modifiers::COMMAND);
-        assert_eq!(w.tab, 3);
+        assert_eq!(w.tab, 0);
+        assert!(!w.ldif_modal_open);
         w.pending.push(Change::Delete("cn=Test".into()));
         w.preview = true;
         w.connected = true;
@@ -4031,6 +4178,57 @@ mod tests {
         w.active_page = Some((Key::Search, token.clone()));
         key(&ctx, &mut w, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(token.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn draft_stage_merges_same_dn_and_blocks_different_dn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workspace(dir.path().join("profiles.json"));
+        w.selected = Some(Entry {
+            dn: "uid=a,dc=example,dc=org".into(),
+            attrs: [("cn".into(), vec![b"Alice".to_vec()])].into(),
+        });
+        assert!(w.stage_change(Change::Modify {
+            dn: "uid=a,dc=example,dc=org".into(),
+            changes: vec![AttributeChange::Replace(
+                "description".into(),
+                vec![b"one".to_vec()],
+            )],
+        }));
+        assert_eq!(w.pending.len(), 1);
+        assert!(w.stage_change(Change::Modify {
+            dn: "uid=a,dc=example,dc=org".into(),
+            changes: vec![AttributeChange::Replace(
+                "sn".into(),
+                vec![b"Example".to_vec()],
+            )],
+        }));
+        match &w.pending[0] {
+            Change::Modify { changes, .. } => {
+                assert_eq!(changes.len(), 2);
+                assert!(
+                    changes
+                        .iter()
+                        .any(|c| Workspace::attr_change_name(c) == "description")
+                );
+                assert!(
+                    changes
+                        .iter()
+                        .any(|c| Workspace::attr_change_name(c) == "sn")
+                );
+            }
+            other => panic!("expected Modify, got other change for {}", other.dn()),
+        }
+        assert_eq!(
+            w.expected.as_ref().map(|e| e.dn.as_str()),
+            Some("uid=a,dc=example,dc=org")
+        );
+        assert!(!w.stage_change(Change::Modify {
+            dn: "uid=b,dc=example,dc=org".into(),
+            changes: vec![AttributeChange::Replace("cn".into(), vec![b"Bob".to_vec()],)],
+        }));
+        assert_eq!(w.pending.len(), 1);
+        assert!(w.status.contains("Apply or discard"));
     }
     #[test]
     fn credential_values_are_hidden_in_inspection_and_modify_preview() {
@@ -4113,7 +4311,11 @@ mod tests {
         w.transfer = w.export_entries(&[entry]);
         w.accept_response(0, Response::Disconnected);
         assert!(!w.include_credentials && w.transfer.is_empty());
-        assert!(w.logs.iter().all(|s| !s.contains("private sample")));
+        assert!(
+            w.logs
+                .iter()
+                .all(|entry| !entry.message.contains("private sample"))
+        );
     }
     fn rendered_text(shape: &egui::epaint::Shape, output: &mut String) {
         match shape {
@@ -4183,7 +4385,11 @@ mod tests {
                 );
                 frame.textures_delta.clear();
             }
-            assert!(w.logs.iter().all(|s| !s.contains("private sample")));
+            assert!(
+                w.logs
+                    .iter()
+                    .all(|entry| !entry.message.contains("private sample"))
+            );
             assert!(w.worker.receiver.try_recv().is_err());
         }
         assert_eq!(attribute_display("cn", b"Example"), "Example");
@@ -4503,7 +4709,7 @@ mod tests {
         assert!(painted.contains("Password saved in keychain"));
         assert!(painted.contains("Forget saved password"));
         assert!(painted.contains("Password (saved password will be used)"));
-        assert!(painted.contains("Delete profile"));
+        assert!(painted.contains("Delete"));
         // While connected with settings collapsed, Save profile stays reachable; the
         // directory sidebar is rendered independently from this connection popover.
         w.connected = true;
@@ -4528,18 +4734,19 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!(
-            painted.contains("Save profile"),
-            "Save profile must remain visible while connected"
+            painted.contains("Save"),
+            "Save must remain visible while connected"
         );
         assert!(
             painted.contains("TLS verified")
                 || painted.contains("Hostname check skipped")
-                || painted.contains("hostname not checked"),
-            "compact connected bar must show TLS status"
+                || painted.contains("hostname not checked")
+                || painted.contains("Connected"),
+            "connected modal must show TLS status via security_lock"
         );
         assert!(
-            painted.contains("Connection settings"),
-            "compact bar must offer a Connection settings expand toggle"
+            painted.contains("Disconnect"),
+            "connected modal must offer Disconnect"
         );
         assert!(!painted.contains("Directory"));
         assert!(

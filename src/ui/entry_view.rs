@@ -145,13 +145,6 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, data: Data<'_>) -> Vec<Action>
             "No readable attributes for this entry. Your current directory identity has no readable attributes; log on with another identity or pick another entry."
         });
     }
-    if !entry
-        .attrs
-        .keys()
-        .any(|name| crate::certificates::kind(name).is_some())
-    {
-        ui.small("No certificates on this entry");
-    }
     let certificates = crate::certificates::user_certificate_count(entry);
     if certificates > 0 {
         ui.strong(format!("Certs: {certificates}")).on_hover_text(
@@ -183,9 +176,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, data: Data<'_>) -> Vec<Action>
 fn empty_state(ui: &mut egui::Ui, connected: bool) {
     ui.add_space(34.0);
     ui.heading(if connected {
-        "Choose an entry"
+        icons::Icon::Entry.text("Choose an entry")
     } else {
-        "Your directory, clearly organized"
+        icons::Icon::Entry.text("Your directory, clearly organized")
     });
     ui.add_space(8.0);
     ui.label(if connected {
@@ -205,7 +198,7 @@ fn toolbar(
     include_credentials: bool,
     actions: &mut Vec<Action>,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         if ui
             .add_enabled(!busy, egui::Button::new("Reload"))
             .on_hover_text("Reload entry / discard draft")
@@ -219,30 +212,11 @@ fn toolbar(
                 !busy && state.view == ViewMode::Table,
                 egui::Button::new("+ Attribute"),
             )
+            .on_hover_text("Add attribute (A)")
             .clicked()
         {
             state.adding = true;
             state.inline = None;
-        }
-        ui.separator();
-        let table = state.view == ViewMode::Table;
-        if ui.selectable_label(table, "Table").clicked() {
-            state.set_view(ViewMode::Table);
-        }
-        let ldif = state.view == ViewMode::Ldif;
-        if ui
-            .selectable_label(ldif, "LDIF")
-            .on_hover_text("Toggle Table | LDIF (V)")
-            .clicked()
-        {
-            state.set_view(ViewMode::Ldif);
-        }
-        if ui
-            .small_button("V")
-            .on_hover_text("Toggle Table | LDIF")
-            .clicked()
-        {
-            state.toggle_view();
         }
         if icons::button(ui, icons::Icon::Copy, "Copy as LDIF", true).clicked() {
             actions.push(Action::CopyLdif(entry_ldif(entry, include_credentials)));
@@ -258,11 +232,21 @@ fn toolbar(
         {
             actions.push(Action::DeleteEntry);
         }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let ldif = state.view == ViewMode::Ldif;
+            if ui
+                .selectable_label(ldif, "LDIF")
+                .on_hover_text("Toggle Table | LDIF (V)")
+                .clicked()
+            {
+                state.set_view(ViewMode::Ldif);
+            }
+            let table = state.view == ViewMode::Table;
+            if ui.selectable_label(table, "Table").clicked() {
+                state.set_view(ViewMode::Table);
+            }
+        });
     });
-    ui.small(format!(
-        "{} attributes · credential values stay hidden",
-        entry.attrs.len()
-    ));
 }
 
 fn table_view(
@@ -290,29 +274,42 @@ fn table_view(
                     .desired_width(f32::INFINITY),
             );
             ui.checkbox(&mut state.add_binary, "Values are base64");
+            let mut stage_add = false;
+            let mut cancel_add = false;
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+                stage_add = true;
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                cancel_add = true;
+            }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Stage add"))
+                    .add_enabled(!busy, egui::Button::new("Stage add (Cmd/Ctrl+Enter)"))
                     .clicked()
                 {
-                    match stage_attribute_values(
-                        &entry.dn,
-                        &state.add_attribute,
-                        &state.add_value,
-                        state.add_binary,
-                        false,
-                    ) {
-                        Ok(change) => {
-                            actions.push(Action::Stage(change));
-                            state.cancel_edit();
-                        }
-                        Err(message) => actions.push(Action::Fail(message)),
-                    }
+                    stage_add = true;
                 }
                 if ui.button("Cancel").clicked() {
-                    state.cancel_edit();
+                    cancel_add = true;
                 }
             });
+            if cancel_add {
+                state.cancel_edit();
+            } else if stage_add {
+                match stage_attribute_values(
+                    &entry.dn,
+                    &state.add_attribute,
+                    &state.add_value,
+                    state.add_binary,
+                    false,
+                ) {
+                    Ok(change) => {
+                        actions.push(Action::Stage(change));
+                        state.cancel_edit();
+                    }
+                    Err(message) => actions.push(Action::Fail(message)),
+                }
+            }
         });
         ui.add_space(6.0);
     }
@@ -406,6 +403,12 @@ fn attribute_value(
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             );
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+                stage_now = true;
+            }
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                cancel_now = true;
+            }
             ui.horizontal(|ui| {
                 ui.checkbox(&mut edit.binary, "Base64");
                 if ui

@@ -22,6 +22,16 @@
     "warning": "e4e0",
     "x-circle": "e4f8",
     "info": "e2ce",
-    "identification-card": "e2c8"
+    "identification-card": "e2c8",
+    "sidebar-simple": "ec24",
+    "list-bullets": "e2f2",
+    "command": "e1c4",
+    "plus": "e3d4",
+    "caret-down": "e136",
+    "caret-right": "e13a",
+    "arrows-out-line-vertical": "e536",
+    "arrows-in-line-vertical": "e532",
+    "circle-half": "e18c",
+    "x": "e4f6"
   }
 }

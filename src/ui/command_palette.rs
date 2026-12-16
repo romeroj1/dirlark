@@ -1,4 +1,6 @@
 //! Small, local command list used by the keyboard-first shell.
+use super::shortcuts;
+use eframe::egui::KeyboardShortcut;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -13,16 +15,58 @@ pub enum Command {
     About,
 }
 
-pub const COMMANDS: &[(Command, &str, &str)] = &[
-    (Command::Browse, "Browse entries", "⌘1"),
-    (Command::Search, "Search directory", "⌘2"),
-    (Command::Schema, "Browse schema", "⌘3"),
-    (Command::Ldif, "Import / export LDIF", "⌘4"),
-    (Command::Connection, "Connection and TLS details", "⌘L"),
-    (Command::Draft, "Review draft", "⌘D"),
-    (Command::OperationLog, "Toggle operation log", "⌘J"),
-    (Command::Theme, "Toggle light / dark theme", ""),
-    (Command::About, "About Dirlark", ""),
+pub struct CommandEntry {
+    pub command: Command,
+    pub label: &'static str,
+    pub shortcut: Option<KeyboardShortcut>,
+}
+
+pub const COMMANDS: &[CommandEntry] = &[
+    CommandEntry {
+        command: Command::Browse,
+        label: "Browse entries",
+        shortcut: Some(shortcuts::BROWSE),
+    },
+    CommandEntry {
+        command: Command::Search,
+        label: "Search directory",
+        shortcut: Some(shortcuts::SEARCH),
+    },
+    CommandEntry {
+        command: Command::Schema,
+        label: "Browse schema",
+        shortcut: Some(shortcuts::SCHEMA),
+    },
+    CommandEntry {
+        command: Command::Ldif,
+        label: "Import / export LDIF",
+        shortcut: None,
+    },
+    CommandEntry {
+        command: Command::Connection,
+        label: "Connection and TLS details",
+        shortcut: Some(shortcuts::CONNECTION),
+    },
+    CommandEntry {
+        command: Command::Draft,
+        label: "Review draft",
+        shortcut: Some(shortcuts::DRAFT),
+    },
+    CommandEntry {
+        command: Command::OperationLog,
+        label: "Toggle operation log",
+        shortcut: Some(shortcuts::OPERATION_LOG),
+    },
+    CommandEntry {
+        command: Command::Theme,
+        label: "Toggle light / dark theme",
+        shortcut: None,
+    },
+    CommandEntry {
+        command: Command::About,
+        label: "About Dirlark",
+        shortcut: None,
+    },
 ];
 
 /// Ordered-subsequence score: larger is better, zero means no match.
