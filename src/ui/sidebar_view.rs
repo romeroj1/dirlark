@@ -267,7 +267,7 @@ fn browse_body(
         for (dn, icon) in state.recent.iter().take(6) {
             let label = rdn_label(dn).to_string();
             let is_selected = selected.as_deref() == Some(dn.as_str());
-            if pill_row(
+            let response = pill_row(
                 ui,
                 &Row {
                     id: dn.clone(),
@@ -278,11 +278,14 @@ fn browse_body(
                     expanded: false,
                     child_hint: None,
                 },
-                is_selected,
-                false,
-            )
-            .clicked()
-            {
+                PillOpts {
+                    selected: is_selected,
+                    focused: false,
+                    show_tree: false,
+                    busy: data.busy,
+                },
+            );
+            if response.row.clicked() {
                 actions.push(Action::Select(dn.clone()));
             }
         }
@@ -331,36 +334,23 @@ fn paint_browse_row(
     let row = &rows[index];
     let is_selected = selected.as_deref() == Some(row.id.as_str());
     let focused = state.focus_index == Some(index);
-    ui.horizontal(|ui| {
-        if state.layout == ListLayout::Tree {
-            ui.add_space(row.depth as f32 * 12.0);
-            if row.expandable {
-                let caret = if row.expanded {
-                    icons::Icon::CaretDown
-                } else {
-                    icons::Icon::CaretRight
-                };
-                if ui
-                    .add_enabled(
-                        !data.busy,
-                        egui::Button::new(caret.glyph().to_string())
-                            .frame(false)
-                            .min_size(egui::vec2(18.0, 22.0)),
-                    )
-                    .clicked()
-                {
-                    actions.push(Action::ToggleExpand(row.id.clone()));
-                }
-            } else {
-                ui.add_space(18.0);
-            }
-        }
-        let response = pill_row(ui, row, is_selected, focused);
-        if response.clicked() {
-            state.focus_index = Some(index);
-            actions.push(Action::Select(row.id.clone()));
-        }
-    });
+    let show_tree = state.layout == ListLayout::Tree;
+    let response = pill_row(
+        ui,
+        row,
+        PillOpts {
+            selected: is_selected,
+            focused,
+            show_tree,
+            busy: data.busy,
+        },
+    );
+    if response.caret_clicked {
+        actions.push(Action::ToggleExpand(row.id.clone()));
+    } else if response.row.clicked() {
+        state.focus_index = Some(index);
+        actions.push(Action::Select(row.id.clone()));
+    }
 }
 
 fn search_body(
@@ -476,8 +466,17 @@ fn search_body(
             for (index, row) in results.iter().enumerate() {
                 let is_selected = data.selected_dn == Some(row.id.as_str());
                 let focused = state.focus_index == Some(index);
-                let response = pill_row(ui, row, is_selected, focused);
-                if response.clicked() {
+                let response = pill_row(
+                    ui,
+                    row,
+                    PillOpts {
+                        selected: is_selected,
+                        focused,
+                        show_tree: false,
+                        busy: data.busy,
+                    },
+                );
+                if response.row.clicked() {
                     state.focus_index = Some(index);
                     actions.push(Action::Select(row.id.clone()));
                 }
@@ -525,34 +524,98 @@ pub fn page_size_row(ui: &mut egui::Ui, page_size: &mut u16, busy: bool) {
     });
 }
 
-fn pill_row(ui: &mut egui::Ui, row: &Row, selected: bool, focused: bool) -> egui::Response {
-    use egui::AtomExt as _;
+const ROW_HEIGHT: f32 = 24.0;
+const DEPTH_STEP: f32 = 12.0;
+const CARET_SLOT: f32 = 18.0;
+
+struct PillOpts {
+    selected: bool,
+    focused: bool,
+    show_tree: bool,
+    busy: bool,
+}
+
+struct PillResponse {
+    row: egui::Response,
+    caret_clicked: bool,
+}
+
+/// Full-width left-aligned row: fixed indent + caret slot, then icon + label.
+/// Avoids `Button` (which centers its galley when stretched to full width).
+fn pill_row(ui: &mut egui::Ui, row: &Row, opts: PillOpts) -> PillResponse {
     let p = theme::colors(ui);
+    let width = ui.available_width().max(40.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::click());
+
+    let hovered = response.hovered();
+    let fill = if opts.selected {
+        p.selection
+    } else if hovered {
+        p.selection.gamma_multiply(0.45)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let stroke = egui::Stroke::new(
+        if opts.focused || opts.selected || hovered {
+            1.0
+        } else {
+            0.0
+        },
+        if opts.focused {
+            p.accent
+        } else if opts.selected {
+            p.border
+        } else {
+            p.border.gamma_multiply(0.6)
+        },
+    );
+    ui.painter()
+        .rect(rect, 8.0, fill, stroke, egui::StrokeKind::Inside);
+
     let text = if let Some(n) = row.child_hint {
         format!("{} · {n}", row.label)
     } else {
         row.label.clone()
     };
     let label = row.icon.text(&text);
-    let response = ui.add(
-        egui::Button::new(
-            egui::RichText::new(label)
-                .color(p.text)
-                .atom_align(egui::Align2::LEFT_CENTER),
-        )
-        .fill(if selected {
-            p.selection
-        } else {
-            egui::Color32::TRANSPARENT
-        })
-        .stroke(egui::Stroke::new(
-            if focused || selected { 1.0 } else { 0.0 },
-            if focused { p.accent } else { p.border },
-        ))
-        .corner_radius(8.0)
-        .min_size(egui::vec2(ui.available_width().max(40.0), 24.0)),
+
+    let mut caret_clicked = false;
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center))
+            .sense(egui::Sense::hover()),
     );
-    response.on_hover_text(&row.id)
+    child.set_min_size(rect.size());
+    child.add_space(4.0);
+    if opts.show_tree {
+        child.add_space(row.depth as f32 * DEPTH_STEP);
+        if row.expandable {
+            let caret = if row.expanded {
+                icons::Icon::CaretDown
+            } else {
+                icons::Icon::CaretRight
+            };
+            let caret_response = child.add_enabled(
+                !opts.busy,
+                egui::Button::new(caret.glyph().to_string())
+                    .frame(false)
+                    .min_size(egui::vec2(CARET_SLOT, ROW_HEIGHT)),
+            );
+            if caret_response.clicked() {
+                caret_clicked = true;
+            }
+        } else {
+            child.add_space(CARET_SLOT);
+        }
+    }
+    child.label(egui::RichText::new(label).color(p.text));
+
+    PillResponse {
+        row: response.on_hover_text(&row.id),
+        caret_clicked,
+    }
 }
 
 /// Whether list navigation keys should be ignored (text field or overlay active).

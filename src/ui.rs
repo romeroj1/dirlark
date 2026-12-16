@@ -971,6 +971,7 @@ impl Workspace {
             Response::Connected(roots, capture) => {
                 self.tls_capture = Some(capture);
                 self.connected = true;
+                self.connection_popover_open = false;
                 self.connection_details_open = false;
                 if self.base.trim().is_empty()
                     && let Some(first) = roots.first()
@@ -4650,6 +4651,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = workspace(dir.path().join("profiles.json"));
         w.connection_details_open = true;
+        w.connection_popover_open = true;
         w.accept_response(
             0,
             Response::Connected(vec!["dc=example,dc=org".into()], Default::default()),
@@ -4658,6 +4660,10 @@ mod tests {
         assert!(
             !w.connection_details_open,
             "connecting must collapse connection details so the Directory tree can use the sidebar"
+        );
+        assert!(
+            !w.connection_popover_open,
+            "successful connect must close the Connection modal back to the top-bar pill"
         );
     }
     #[test]
