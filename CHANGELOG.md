@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-alpha.14 - prepared
+
+Command-first UI workbench overhaul (`Browse | Search` sidebar, `Cmd/Ctrl+K` palette, centered modals, inline Entry editing, full-width Operation log drawer, and updated Phosphor icons). See [alpha.14 notes](docs/releases/0.1.0-alpha.14.md) for release limits and signing status.
+
+- Command-first UI workbench overhaul, `Browse | Search` sidebar, clean Entry inspector with `Table | LDIF` toggle, full-width Operation log & Draft drawers, and regenerated Phosphor icon subset (#43).
+- Bumped `rcgen` from `0.14.10` to `0.14.12` (#41).
+
 ## 0.1.0-alpha.13 - prepared
 
 macOS-only cut: if Restart cannot write `/Applications`, still open the staged update so the new build can self-promote. See [alpha.13 notes](docs/releases/0.1.0-alpha.13.md).
