@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-alpha.15 - prepared
+
+macOS-only cut: fixes swallowed pointer clicks on sidebar tree/recent/search rows and adds `signing.toml` fallback to `tools/sign_notarize_macos.py`. See [alpha.15 notes](docs/releases/0.1.0-alpha.15.md) for release limits and signing status.
+
+- Fixed `pill_row` hover child swallowing pointer clicks over sidebar row labels and added a headless pointer-click test (#45).
+- Added `~/.config/dirlark/signing.toml` fallback to `tools/sign_notarize_macos.py` (#46).
+
 ## 0.1.0-alpha.14 - prepared
 
 Command-first UI workbench overhaul (`Browse | Search` sidebar, `Cmd/Ctrl+K` palette, centered modals, inline Entry editing, full-width Operation log drawer, and updated Phosphor icons). See [alpha.14 notes](docs/releases/0.1.0-alpha.14.md) for release limits and signing status.
