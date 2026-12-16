@@ -18,31 +18,31 @@ pub struct Palette {
 pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            background: Color32::from_rgb(18, 26, 35),
-            surface: Color32::from_rgb(23, 34, 46),
-            input: Color32::from_rgb(16, 24, 33),
-            text: Color32::from_rgb(231, 239, 246),
-            muted: Color32::from_rgb(167, 185, 201),
-            border: Color32::from_rgb(53, 72, 89),
-            accent: Color32::from_rgb(103, 211, 187),
-            on_accent: Color32::from_rgb(13, 39, 35),
-            selection: Color32::from_rgb(32, 65, 70),
-            error: Color32::from_rgb(255, 177, 164),
-            warning: Color32::from_rgb(245, 207, 135),
+            background: Color32::from_rgb(14, 16, 19),
+            surface: Color32::from_rgb(20, 23, 28),
+            input: Color32::from_rgb(25, 29, 36),
+            text: Color32::from_rgb(230, 233, 239),
+            muted: Color32::from_rgb(138, 147, 163),
+            border: Color32::from_rgb(35, 40, 50),
+            accent: Color32::from_rgb(124, 140, 255),
+            on_accent: Color32::from_rgb(14, 16, 19),
+            selection: Color32::from_rgb(29, 35, 48),
+            error: Color32::from_rgb(255, 107, 107),
+            warning: Color32::from_rgb(245, 184, 75),
         }
     } else {
         Palette {
-            background: Color32::from_rgb(246, 248, 251),
+            background: Color32::from_rgb(246, 247, 249),
             surface: Color32::WHITE,
-            input: Color32::from_rgb(247, 250, 252),
-            text: Color32::from_rgb(30, 48, 65),
-            muted: Color32::from_rgb(83, 103, 121),
-            border: Color32::from_rgb(195, 208, 220),
-            accent: Color32::from_rgb(13, 107, 91),
+            input: Color32::from_rgb(241, 243, 246),
+            text: Color32::from_rgb(22, 26, 34),
+            muted: Color32::from_rgb(93, 102, 118),
+            border: Color32::from_rgb(225, 229, 236),
+            accent: Color32::from_rgb(74, 91, 216),
             on_accent: Color32::WHITE,
-            selection: Color32::from_rgb(218, 238, 232),
-            error: Color32::from_rgb(166, 41, 49),
-            warning: Color32::from_rgb(126, 78, 5),
+            selection: Color32::from_rgb(231, 235, 251),
+            error: Color32::from_rgb(193, 41, 41),
+            warning: Color32::from_rgb(129, 86, 0),
         }
     }
 }
@@ -95,6 +95,7 @@ pub fn install(ctx: &egui::Context) {
         v.warn_fg_color = p.warning;
         v.window_corner_radius = egui::CornerRadius::same(8);
         v.window_stroke = Stroke::new(1.0, p.border);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
         v.selection.bg_fill = p.selection;
         v.selection.stroke = Stroke::new(1.5, p.accent);
         for widget in [
@@ -104,7 +105,7 @@ pub fn install(ctx: &egui::Context) {
             &mut v.widgets.active,
             &mut v.widgets.open,
         ] {
-            widget.corner_radius = egui::CornerRadius::same(5);
+            widget.corner_radius = egui::CornerRadius::same(8);
             widget.fg_stroke = Stroke::new(1.0, p.text);
             widget.bg_stroke = Stroke::new(1.0, p.border);
             widget.bg_fill = p.surface;
@@ -115,9 +116,11 @@ pub fn install(ctx: &egui::Context) {
         v.widgets.hovered.bg_fill = p.selection;
         v.widgets.hovered.weak_bg_fill = p.selection;
         v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
-        v.widgets.active.bg_stroke = Stroke::new(2.0, p.accent);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, p.accent);
         v.widgets.active.bg_fill = p.selection;
         v.widgets.active.weak_bg_fill = p.selection;
+        v.widgets.open.bg_fill = p.selection;
+        v.widgets.open.weak_bg_fill = p.selection;
         ctx.set_style_of(mode, style);
     }
 }

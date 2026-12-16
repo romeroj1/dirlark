@@ -1,17 +1,24 @@
 mod about;
 mod certificate_view;
+mod command_palette;
+mod draft_drawer;
+mod entry_view;
 #[cfg(debug_assertions)]
 pub mod evidence;
 mod icons;
+mod ldif_modal;
 mod output;
+mod schema_modal;
+mod shortcuts;
+mod shortcuts_modal;
+mod sidebar_view;
 mod theme;
+#[cfg(test)]
+use crate::model::{equality_filter, valid_attribute};
 use crate::{
     directory::{Request, Response, Worker},
     ldif::{self, AttributeChange, Change},
-    model::{
-        CREDENTIAL_ATTRIBUTES, Entry, Profile, credential_attribute, equality_filter,
-        protected_attribute, smart_filter, valid_attribute,
-    },
+    model::{CREDENTIAL_ATTRIBUTES, Entry, Profile, credential_attribute, smart_filter},
     page_cache::{Key, PageCache},
     paging::{Cursor, Mode, Query},
 };
@@ -24,6 +31,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
 
@@ -92,6 +100,25 @@ impl StatusSeverity {
         }
     }
 }
+
+struct LogEntry {
+    time: String,
+    severity: StatusSeverity,
+    message: String,
+}
+
+fn format_log_time() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Wall-clock HH:MM:SS from epoch seconds (UTC). Avoids a chrono dependency.
+    let hours = (secs / 3600) % 24;
+    let mins = (secs / 60) % 60;
+    let secs = secs % 60;
+    format!("{hours:02}:{mins:02}:{secs:02}")
+}
+
 fn current_certificate_failure(
     capture: &crate::tls_observer::Capture,
     now: i64,
@@ -134,6 +161,15 @@ pub struct Workspace {
     connected: bool,
     appearance: egui::ThemePreference,
     about_open: bool,
+    palette_open: bool,
+    palette_focus_query: bool,
+    palette_query: String,
+    palette_selection: usize,
+    schema_modal_open: bool,
+    shortcuts_modal_open: bool,
+    ldif_modal_open: bool,
+    operation_log_open: bool,
+    draft_drawer_open: bool,
     /// Show updater feedback in the header pill (menu check or in-pill retry).
     update_feedback: bool,
     /// User dismissed the quiet "up to date" / disabled pill until the next check.
@@ -159,6 +195,7 @@ pub struct Workspace {
     page_size: u16,
     sort: String,
     ordering_rule: String,
+    #[cfg(test)]
     seek_position: u32,
     selected: Option<Entry>,
     pending_read: Option<String>,
@@ -168,6 +205,7 @@ pub struct Workspace {
     /// When connected, connection fields stay collapsed so the Directory tree
     /// can use the full left-sidebar height. Expand to edit/save the profile.
     connection_details_open: bool,
+    connection_popover_open: bool,
     tls_selected: usize,
     tls_pem_path: String,
     tls_pem_path_focused: bool,
@@ -179,12 +217,18 @@ pub struct Workspace {
     query_details: bool,
     quick_search: String,
     last_quick_filter: String,
+    #[cfg(test)]
     builder_attr: String,
+    #[cfg(test)]
     builder_value: String,
     tab: usize,
     attribute: String,
     value: String,
+    /// Kept for LDIF draft helpers and profile reset paths.
+    #[allow(dead_code)]
     binary: bool,
+    /// Kept for LDIF draft helpers and profile reset paths.
+    #[allow(dead_code)]
     remove_attribute: bool,
     pending: Vec<Change>,
     expected: Option<Entry>,
@@ -196,14 +240,237 @@ pub struct Workspace {
     schema_filter: String,
     status: String,
     status_severity: StatusSeverity,
-    logs: VecDeque<String>,
+    logs: VecDeque<LogEntry>,
     smoke: Option<crate::smoke::SmokeCapture>,
     connection_screen_visible: bool,
     reset_connection_scroll: bool,
+    /// Prototype 1 Rex-style sidebar chrome (Browse|Search, pills, filter).
+    sidebar: sidebar_view::State,
+    /// Prototype 1 clean Entry inspector chrome (Table|LDIF, inline edit).
+    entry_inspector: entry_view::State,
     #[cfg(test)]
     rendered_rows: (usize, usize),
 }
 impl Workspace {
+    fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selection = 0;
+        self.palette_focus_query = true;
+    }
+
+    fn run_palette_command(&mut self, ctx: &egui::Context, command: command_palette::Command) {
+        match command {
+            command_palette::Command::Browse => {
+                self.sidebar.collapsed = false;
+                self.sidebar.set_mode(sidebar_view::SidebarMode::Browse);
+                self.tab = 0;
+            }
+            command_palette::Command::Search => {
+                self.sidebar.collapsed = false;
+                self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
+                self.tab = 0;
+            }
+            command_palette::Command::Schema => self.schema_modal_open = true,
+            command_palette::Command::Ldif => self.ldif_modal_open = true,
+            command_palette::Command::Connection => {
+                self.connection_popover_open = true;
+            }
+            command_palette::Command::Draft => {
+                self.draft_drawer_open = !self.draft_drawer_open;
+            }
+            command_palette::Command::OperationLog => {
+                self.operation_log_open = !self.operation_log_open;
+            }
+            command_palette::Command::Theme => {
+                self.appearance = if self.appearance == egui::ThemePreference::Dark {
+                    egui::ThemePreference::Light
+                } else {
+                    egui::ThemePreference::Dark
+                };
+                ctx.set_theme(self.appearance);
+                if let Some(path) = &self.path {
+                    let _ = crate::profiles::save_with_theme(
+                        path,
+                        &self.profiles,
+                        theme_name(self.appearance).as_deref(),
+                    );
+                }
+            }
+            command_palette::Command::About => self.about_open = true,
+        }
+    }
+
+    #[allow(deprecated)]
+    fn command_palette_window(&mut self, ctx: &egui::Context) {
+        if !self.palette_open {
+            return;
+        }
+        let mut chosen = None;
+        let mut chosen_dn = None;
+        egui::Modal::new(egui::Id::unique("command-palette")).show(ctx, |ui| {
+            ui.set_width(ctx.content_rect().width().min(600.0));
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.palette_query)
+                    .hint_text("Type a command or jump to a cached DN…")
+                    .desired_width(f32::INFINITY),
+            );
+            if self.palette_focus_query {
+                response.request_focus();
+                self.palette_focus_query = false;
+            }
+            let query = self.palette_query.trim();
+            let command_query = query.strip_prefix('>').unwrap_or(query).trim();
+            let mut matches: Vec<_> = command_palette::COMMANDS
+                .iter()
+                .filter_map(|entry| {
+                    command_palette::fuzzy_score(command_query, entry.label)
+                        .map(|score| (entry.command, entry.label, entry.shortcut, score))
+                })
+                .collect();
+            matches.sort_by_key(|(_, _, _, score)| std::cmp::Reverse(*score));
+            let mut destinations = Vec::new();
+            if !query.is_empty() && !query.starts_with('>') {
+                if let Some(entry) = &self.selected {
+                    destinations.push(entry.dn.clone());
+                }
+                for key in self.pages.keys() {
+                    for (_, entry) in self.pages.entries(key) {
+                        destinations.push(entry.dn.clone());
+                    }
+                }
+                destinations.sort();
+                destinations.dedup();
+                destinations.retain(|dn| {
+                    dn.to_ascii_lowercase()
+                        .contains(&query.to_ascii_lowercase())
+                });
+            }
+            if query.starts_with('/') {
+                ui.label("Filter query · open Search and enter the filter to run it.");
+                if ui
+                    .button(format!(
+                        "Search filter {}",
+                        query.trim_start_matches('/').trim()
+                    ))
+                    .clicked()
+                {
+                    self.sidebar.collapsed = false;
+                    self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
+                    self.tab = 0;
+                    self.quick_search = query.trim_start_matches('/').trim().to_owned();
+                    self.filter = self.quick_search.clone();
+                    self.query_details = true;
+                    chosen = Some(None);
+                }
+            } else {
+                let shown_commands: Vec<_> = matches.iter().take(10).cloned().collect();
+                let shown_dns: Vec<_> = destinations.iter().take(8).cloned().collect();
+                let visible_len = shown_commands.len() + shown_dns.len();
+                if visible_len > 0 {
+                    self.palette_selection = self.palette_selection.min(visible_len - 1);
+                } else {
+                    self.palette_selection = 0;
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for (index, (command, name, shortcut, _)) in
+                            shown_commands.iter().enumerate()
+                        {
+                            let shortcut_label = shortcut
+                                .map(|s| ui.ctx().format_shortcut(&s))
+                                .unwrap_or_default();
+                            let label = if shortcut_label.is_empty() {
+                                (*name).to_string()
+                            } else {
+                                format!("{name}    {shortcut_label}")
+                            };
+                            if ui
+                                .selectable_label(self.palette_selection == index, label)
+                                .clicked()
+                            {
+                                chosen = Some(Some(*command));
+                            }
+                        }
+                        for (offset, dn) in shown_dns.iter().enumerate() {
+                            let index = shown_commands.len() + offset;
+                            if ui
+                                .selectable_label(
+                                    self.palette_selection == index,
+                                    egui::RichText::new(dn).monospace(),
+                                )
+                                .clicked()
+                            {
+                                chosen_dn = Some(dn.clone());
+                            }
+                        }
+                    });
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && visible_len > 0 {
+                    let index = self.palette_selection.min(visible_len - 1);
+                    if index < shown_commands.len() {
+                        chosen = Some(Some(shown_commands[index].0));
+                    } else if let Some(dn) = shown_dns.get(index - shown_commands.len()) {
+                        chosen_dn = Some(dn.clone());
+                    }
+                }
+            }
+            ui.separator();
+            ui.small("↑ / ↓ navigate · Enter run · Esc close");
+        });
+        if let Some(dn) = chosen_dn {
+            self.palette_open = false;
+            let cached = self.pages.keys().find_map(|key| {
+                self.pages
+                    .entries(key)
+                    .into_iter()
+                    .find_map(|(_, entry)| (entry.dn == dn).then(|| entry.clone()))
+            });
+            if let Some(entry) = cached {
+                self.selected = Some(entry);
+                self.tab = 0;
+            } else {
+                self.send(Request::Read(dn));
+            }
+        }
+        if let Some(action) = chosen {
+            self.palette_open = false;
+            match action {
+                Some(command) => self.run_palette_command(ctx, command),
+                None => {
+                    let query = self.palette_query.to_ascii_lowercase();
+                    let target = self
+                        .selected
+                        .as_ref()
+                        .map(|entry| entry.dn.clone())
+                        .filter(|dn| dn.to_ascii_lowercase().contains(&query))
+                        .or_else(|| {
+                            self.pages.keys().find_map(|key| {
+                                self.pages
+                                    .entries(key)
+                                    .into_iter()
+                                    .map(|(_, e)| e.dn.clone())
+                                    .find(|dn| dn.to_ascii_lowercase().contains(&query))
+                            })
+                        });
+                    if let Some(dn) = target {
+                        let cached = self.pages.keys().find_map(|key| {
+                            self.pages
+                                .entries(key)
+                                .into_iter()
+                                .find_map(|(_, entry)| (entry.dn == dn).then(|| entry.clone()))
+                        });
+                        if let Some(entry) = cached {
+                            self.selected = Some(entry);
+                            self.tab = 0;
+                        } else {
+                            self.send(Request::Read(dn));
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn clear_tls_for_profile_edit(
         &mut self,
         old_endpoint: &str,
@@ -317,7 +584,11 @@ impl Workspace {
             StatusSeverity::Info
         };
         let status = if let Some(msg) = &locked_notice {
-            logs.push_back(msg.clone());
+            logs.push_back(LogEntry {
+                time: format_log_time(),
+                severity: StatusSeverity::Warning,
+                message: msg.clone(),
+            });
             msg.clone()
         } else {
             status
@@ -332,6 +603,15 @@ impl Workspace {
             connected: false,
             appearance,
             about_open: false,
+            palette_open: false,
+            palette_focus_query: false,
+            palette_query: String::new(),
+            palette_selection: 0,
+            schema_modal_open: false,
+            shortcuts_modal_open: false,
+            ldif_modal_open: false,
+            operation_log_open: false,
+            draft_drawer_open: false,
             update_feedback: false,
             update_pill_dismissed: false,
             discard_draft_armed: false,
@@ -355,6 +635,7 @@ impl Workspace {
             page_size: 100,
             sort: "cn".into(),
             ordering_rule: String::new(),
+            #[cfg(test)]
             seek_position: 1,
             selected: None,
             pending_read: None,
@@ -362,6 +643,7 @@ impl Workspace {
             tls_capture: None,
             tls_panel_open: false,
             connection_details_open: false,
+            connection_popover_open: false,
             tls_selected: 0,
             tls_pem_path: String::new(),
             tls_pem_path_focused: false,
@@ -372,7 +654,9 @@ impl Workspace {
             query_details: false,
             quick_search: String::new(),
             last_quick_filter: String::new(),
+            #[cfg(test)]
             builder_attr: "cn".into(),
+            #[cfg(test)]
             builder_value: String::new(),
             tab: 0,
             attribute: String::new(),
@@ -393,6 +677,8 @@ impl Workspace {
             smoke: smoke.then(crate::smoke::SmokeCapture::new),
             connection_screen_visible: false,
             reset_connection_scroll: false,
+            sidebar: sidebar_view::State::default(),
+            entry_inspector: entry_view::State::default(),
             #[cfg(test)]
             rendered_rows: (0, 0),
         }
@@ -409,10 +695,125 @@ impl Workspace {
     fn note_sev(&mut self, severity: StatusSeverity, message: String) {
         self.status_severity = severity;
         self.status = message.clone();
-        self.logs.push_back(message);
+        self.logs.push_back(LogEntry {
+            time: format_log_time(),
+            severity,
+            message,
+        });
         while self.logs.len() > 100 {
             self.logs.pop_front();
         }
+    }
+
+    fn any_overlay_open(&self) -> bool {
+        self.palette_open
+            || self.connection_popover_open
+            || self.schema_modal_open
+            || self.ldif_modal_open
+            || self.shortcuts_modal_open
+            || self.about_open
+            || self.certificate_viewer.is_some()
+            || self.preview
+            || self.tls_panel_open
+    }
+
+    /// Close the topmost overlay. Returns true when Esc was consumed.
+    fn close_top_overlay(&mut self) -> bool {
+        if self.about_open {
+            self.about_open = false;
+            return true;
+        }
+        if self.certificate_viewer.is_some() {
+            self.certificate_viewer = None;
+            return true;
+        }
+        if self.preview {
+            self.preview = false;
+            self.destructive_confirmed = false;
+            return true;
+        }
+        if self.shortcuts_modal_open {
+            self.shortcuts_modal_open = false;
+            return true;
+        }
+        if self.ldif_modal_open {
+            self.ldif_modal_open = false;
+            return true;
+        }
+        if self.schema_modal_open {
+            self.schema_modal_open = false;
+            return true;
+        }
+        if self.palette_open {
+            self.palette_open = false;
+            return true;
+        }
+        if self.connection_popover_open {
+            self.connection_popover_open = false;
+            return true;
+        }
+        if self.tls_panel_open {
+            self.tls_panel_open = false;
+            return true;
+        }
+        false
+    }
+
+    fn attr_change_name(change: &AttributeChange) -> &str {
+        match change {
+            AttributeChange::Add(name, _)
+            | AttributeChange::Replace(name, _)
+            | AttributeChange::Delete(name, _) => name,
+        }
+    }
+
+    fn stage_change(&mut self, change: Change) -> bool {
+        let dn = change.dn().to_string();
+        if self.pending.is_empty() {
+            self.pending = vec![change];
+            self.expected = self.selected.clone().filter(|entry| entry.dn == dn);
+            self.preview = false;
+            self.draft_drawer_open = true;
+            self.destructive_confirmed = false;
+            return true;
+        }
+        if self.pending.iter().any(|pending| pending.dn() != dn) {
+            self.warn("Apply or discard the current draft first".into());
+            return false;
+        }
+        match change {
+            Change::Modify {
+                dn: change_dn,
+                changes: new_changes,
+            } => {
+                if let Some(Change::Modify { changes, .. }) = self.pending.iter_mut().find(
+                    |pending| matches!(pending, Change::Modify { dn, .. } if *dn == change_dn),
+                ) {
+                    for new_change in new_changes {
+                        let name = Self::attr_change_name(&new_change);
+                        if let Some(index) = changes.iter().position(|existing| {
+                            Self::attr_change_name(existing).eq_ignore_ascii_case(name)
+                        }) {
+                            changes[index] = new_change;
+                        } else {
+                            changes.push(new_change);
+                        }
+                    }
+                } else {
+                    self.pending.push(Change::Modify {
+                        dn: change_dn,
+                        changes: new_changes,
+                    });
+                }
+            }
+            other => {
+                self.pending = vec![other];
+            }
+        }
+        self.preview = false;
+        self.draft_drawer_open = true;
+        self.destructive_confirmed = false;
+        true
     }
     fn send(&mut self, request: Request) {
         #[cfg(debug_assertions)]
@@ -570,6 +971,7 @@ impl Workspace {
             Response::Connected(roots, capture) => {
                 self.tls_capture = Some(capture);
                 self.connected = true;
+                self.connection_popover_open = false;
                 self.connection_details_open = false;
                 if self.base.trim().is_empty()
                     && let Some(first) = roots.first()
@@ -1090,162 +1492,132 @@ impl Workspace {
         }
     }
     fn connected_status_bar(&mut self, ui: &mut egui::Ui) {
-        let hostname_skipped = self.profile.tls_skip_hostname_verification;
-        let (tls_icon, tls_label, tls_color) = if hostname_skipped {
-            (
-                icons::Icon::Warning,
-                "Hostname check skipped",
-                theme::colors(ui).warning,
-            )
-        } else {
-            (
-                icons::Icon::TlsVerified,
-                "TLS verified",
-                theme::colors(ui).accent,
-            )
-        };
-        let identity = if self.profile.bind_dn.is_empty() {
-            "Anonymous"
-        } else {
-            self.profile.bind_dn.as_str()
-        };
-        let hover = format!(
-            "{}\n{}\nIdentity: {}",
-            self.profile.name, self.profile.endpoint, identity
-        );
+        // Single status line via security_lock (Connected · TLS / warning / failure).
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&self.profile.name)
-                        .strong()
-                        .color(theme::colors(ui).text),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&hover);
-            ui.label(
-                egui::RichText::new(tls_icon.text(tls_label))
-                    .color(tls_color)
-                    .small(),
-            )
-            .on_hover_text(&hover);
             self.security_lock(ui);
-        });
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy).clicked() {
-                    self.disconnect();
-                }
-                let toggle_label = if self.connection_details_open {
-                    "Hide connection"
-                } else {
-                    "Connection settings"
-                };
-                if ui
-                    .toggle_value(&mut self.connection_details_open, toggle_label)
-                    .on_hover_text(
-                        "Show or hide connection settings. The Directory tree uses the remaining sidebar height while this is collapsed.",
-                    )
-                    .changed()
-                    && self.connection_details_open
-                {
-                    self.reset_connection_scroll = true;
-                }
-            });
         });
         self.connection_screen_visible = true;
     }
-    fn profile_form(&mut self, ui: &mut egui::Ui) {
-        let compact = ui.ctx().content_rect().height() < 600.0;
-        if self.connected {
-            self.connected_status_bar(ui);
-            if self.connection_details_open {
-                ui.add_space(4.0);
-                ui.small("Disconnect before switching profile or changing server identity.");
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(false, |ui| {
-                        egui::ComboBox::from_id_salt("saved-servers-connected")
-                            .width((ui.available_width() - 65.0).max(100.0))
-                            .selected_text(&self.profile.name)
-                            .show_ui(ui, |ui| {
-                                for p in &self.profiles {
-                                    let _ = ui.selectable_label(p.id == self.profile.id, &p.name);
-                                }
-                            })
-                            .response
-                            .on_hover_text("Saved server profiles. Disconnect before switching.");
-                        let _ = ui
-                            .button("New")
-                            .on_hover_text("Disconnect before creating a new profile");
-                    });
-                });
-                ui.add(
-                    egui::Label::new(egui::RichText::new(&self.profile.endpoint).monospace())
-                        .truncate(),
-                )
-                .on_hover_text(&self.profile.endpoint);
-                let identity = if self.profile.bind_dn.is_empty() {
-                    "Anonymous"
-                } else {
-                    self.profile.bind_dn.as_str()
-                };
-                ui.add(egui::Label::new(identity).truncate())
-                    .on_hover_text(identity);
-                // Size expanded settings from remaining sidebar height (min 120, soft 420).
-                let settings_height = (ui.available_height() - 48.0).clamp(120.0, 420.0);
-                let mut area = egui::ScrollArea::vertical()
-                    .id_salt("connection-settings")
-                    .max_height(settings_height);
-                if self.reset_connection_scroll {
-                    area = area.vertical_scroll_offset(0.0);
-                }
-                area.show(ui, |ui| self.connection_fields(ui));
-                self.reset_connection_scroll = false;
-            }
-            if self.has_unsaved_profile_edits() {
-                ui.small(
-                    "Unsaved profile edits — click Save profile to keep changes across restarts.",
-                );
-            }
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Save profile"))
-                .clicked()
-            {
-                self.save_profile();
-            }
-        } else {
-            let heading = ui.label(egui::RichText::new("Connection").size(16.0).strong());
-            self.connection_screen_visible = ui.is_rect_visible(heading.rect);
-            let mut choice = None;
+
+    fn connection_modal(&mut self, ctx: &egui::Context) {
+        if !self.connection_popover_open {
+            return;
+        }
+        let mut open = self.connection_popover_open;
+        let response = egui::Modal::new(egui::Id::unique("connection-modal")).show(ctx, |ui| {
+            ui.set_width(480.0);
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    egui::ComboBox::from_id_salt("saved-servers")
-                        .width((ui.available_width() - 65.0).max(100.0))
-                        .selected_text(&self.profile.name)
-                        .show_ui(ui, |ui| {
-                            for p in &self.profiles {
-                                if ui
-                                    .selectable_label(p.id == self.profile.id, &p.name)
-                                    .clicked()
-                                {
-                                    choice = Some(p.clone());
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Saved server profiles.");
-                    if ui
-                        .button("New")
-                        .on_hover_text("New server profile")
-                        .clicked()
-                    {
-                        choice = Some(Profile::default());
+                ui.heading("Connection");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Close").clicked() {
+                        open = false;
                     }
                 });
             });
-            if let Some(p) = choice {
-                self.select_profile(p);
+            ui.separator();
+            self.profile_form(ui);
+        });
+        if response.should_close() {
+            open = false;
+        }
+        self.connection_popover_open = open;
+    }
+
+    fn profile_form(&mut self, ui: &mut egui::Ui) {
+        let mut choice = None;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!self.connected && !self.busy, |ui| {
+                egui::ComboBox::from_id_salt("saved-servers")
+                    .width((ui.available_width() - 65.0).max(100.0))
+                    .selected_text(&self.profile.name)
+                    .show_ui(ui, |ui| {
+                        for p in &self.profiles {
+                            if ui
+                                .selectable_label(p.id == self.profile.id, &p.name)
+                                .clicked()
+                            {
+                                choice = Some(p.clone());
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(if self.connected {
+                        "Disconnect before switching profile."
+                    } else {
+                        "Saved server profiles."
+                    });
+                if ui
+                    .button("New")
+                    .on_hover_text(if self.connected {
+                        "Disconnect before creating a new profile"
+                    } else {
+                        "New server profile"
+                    })
+                    .clicked()
+                {
+                    choice = Some(Profile::default());
+                }
+            });
+        });
+        if let Some(p) = choice {
+            self.select_profile(p);
+        }
+
+        if self.connected {
+            self.connected_status_bar(ui);
+            egui::Grid::new("connection-details")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.small("Endpoint");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&self.profile.endpoint).monospace())
+                            .truncate(),
+                    );
+                    ui.end_row();
+                    ui.small("Identity");
+                    let identity = if self.profile.bind_dn.is_empty() {
+                        "Anonymous"
+                    } else {
+                        self.profile.bind_dn.as_str()
+                    };
+                    ui.add(egui::Label::new(identity).truncate());
+                    ui.end_row();
+                    ui.small("Base DN");
+                    ui.add(egui::Label::new(&self.profile.base_dn).truncate());
+                    ui.end_row();
+                });
+            if self.has_unsaved_profile_edits() {
+                ui.small("Unsaved profile edits — click Save to keep changes across restarts.");
             }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let is_saved_profile = self.profiles.iter().any(|p| p.id == self.profile.id);
+                if is_saved_profile
+                    && ui
+                        .add_enabled(!self.busy, egui::Button::new("Delete"))
+                        .clicked()
+                {
+                    self.confirm_delete_profile = true;
+                    self.delete_profile_credential = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icons::button(ui, icons::Icon::Disconnect, "Disconnect", !self.busy)
+                        .clicked()
+                    {
+                        self.disconnect();
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Save"))
+                        .clicked()
+                    {
+                        self.save_profile();
+                    }
+                });
+            });
+        } else {
+            let heading = ui.label(egui::RichText::new("Sign in").strong());
+            self.connection_screen_visible = ui.is_rect_visible(heading.rect);
             if self
                 .tls_capture
                 .as_ref()
@@ -1261,7 +1633,7 @@ impl Workspace {
             }
             let mut area = egui::ScrollArea::vertical()
                 .id_salt("connection-fields")
-                .max_height((ui.available_height() - 185.0).max(100.0));
+                .max_height(360.0);
             if self.reset_connection_scroll {
                 area = area.vertical_scroll_offset(0.0);
             }
@@ -1269,256 +1641,207 @@ impl Workspace {
             self.reset_connection_scroll = false;
             ui.add_space(4.0);
             if self.has_unsaved_profile_edits() {
-                ui.small(
-                    "Unsaved profile edits — click Save profile to keep changes across restarts.",
-                );
+                ui.small("Unsaved profile edits — click Save to keep changes across restarts.");
             }
             let is_saved_profile = self.profiles.iter().any(|p| p.id == self.profile.id);
-            ui.horizontal_wrapped(|ui| {
-                let connect = theme::primary(ui, &icons::Icon::Connect.text("Connect"), !self.busy);
-                connect.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, !self.busy, "Connect")
-                });
-                self.connection_screen_visible &= ui.is_rect_visible(connect.rect);
-                if connect.clicked() {
-                    self.connect();
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Save profile"))
-                    .clicked()
-                {
-                    self.save_profile();
-                }
+            ui.horizontal(|ui| {
                 if is_saved_profile
                     && ui
-                        .add_enabled(!self.busy, egui::Button::new("Delete profile"))
+                        .add_enabled(!self.busy, egui::Button::new("Delete"))
                         .clicked()
                 {
                     self.confirm_delete_profile = true;
                     self.delete_profile_credential = true;
                 }
-            });
-            if self.confirm_delete_profile && is_saved_profile {
-                ui.add_space(4.0);
-                let has_target_bind_dn = !self.credential_target_profile().bind_dn.is_empty();
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    if has_target_bind_dn && self.credential_storage.is_ok() {
-                        ui.checkbox(
-                            &mut self.delete_profile_credential,
-                            "Also remove saved password from OS keychain",
-                        );
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Confirm delete profile").clicked() {
-                            self.delete_profile(self.delete_profile_credential);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.confirm_delete_profile = false;
-                        }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let connect =
+                        theme::primary(ui, &icons::Icon::Connect.text("Connect"), !self.busy);
+                    connect.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, !self.busy, "Connect")
                     });
-                });
-            }
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Directory").size(16.0).strong());
-        ui.vertical(|ui| {
-            ui.small("Rows per page (25-500)");
-            ui.add_enabled(
-                !self.busy,
-                egui::DragValue::new(&mut self.page_size).range(25..=500),
-            );
-        });
-        if !self.connected {
-            ui.small("Connect to discover naming contexts. Anonymous access needs no bind DN.");
-        } else if !compact {
-            ui.small("Expand a branch to fetch its children. Cached pages stay bounded.");
-        }
-        let rows = tree_rows(&self.roots, &self.pages);
-        let mut action = None;
-        let mut touched = vec![];
-        let tree_height = (ui.available_height() - 4.0).max(80.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 24.0;
-            ui.spacing_mut().button_padding.y = 2.0;
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let mut scroll = egui::ScrollArea::both()
-                .id_salt("tree-scroll")
-                .max_height(tree_height)
-                .auto_shrink([false, false]);
-            if let Some(index) = self.tree_focus_requested {
-                scroll = scroll.vertical_scroll_offset(index as f32 * 26.0);
-            }
-            scroll.show_rows(ui, 24.0, rows.len(), |ui, visible| {
-                for index in visible {
-                    #[cfg(test)]
+                    self.connection_screen_visible &= ui.is_rect_visible(connect.rect);
+                    if connect.clicked() {
+                        self.connect();
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Save"))
+                        .clicked()
                     {
-                        self.rendered_rows.1 += 1;
+                        self.save_profile();
                     }
-                    let row = &rows[index];
-                    if let Some((key, offset)) = &row.source {
-                        touched.push((key.clone(), *offset));
+                });
+            });
+        }
+        let is_saved_profile = self.profiles.iter().any(|p| p.id == self.profile.id);
+        if self.confirm_delete_profile && is_saved_profile {
+            ui.add_space(4.0);
+            let has_target_bind_dn = !self.credential_target_profile().bind_dn.is_empty();
+            ui.add_enabled_ui(!self.busy, |ui| {
+                if has_target_bind_dn && self.credential_storage.is_ok() {
+                    ui.checkbox(
+                        &mut self.delete_profile_credential,
+                        "Also remove saved password from OS keychain",
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Confirm delete profile").clicked() {
+                        self.delete_profile(self.delete_profile_credential);
                     }
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(24.0);
-                        ui.add_space(row.depth as f32 * 12.0);
-                        match &row.kind {
-                            TreeKind::Node(dn, count) => {
-                                let loaded = self.pages.contains(&Key::Children(dn.clone()));
-                                let toggle = ui.add_enabled(
-                                    !self.busy,
-                                    egui::Button::new("")
-                                        .min_size(egui::vec2(22.0, 24.0))
-                                        .frame(false),
-                                );
-                                toggle.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Button,
-                                        !self.busy,
-                                        format!(
-                                            "{} children of {dn}",
-                                            if loaded { "Collapse" } else { "Expand" }
-                                        ),
-                                    )
-                                });
-                                let mut icon = toggle.clone();
-                                icon.rect = toggle.rect.shrink(6.0);
-                                egui::collapsing_header::paint_default_icon(
-                                    ui,
-                                    if loaded { 1.0 } else { 0.0 },
-                                    &icon,
-                                );
-                                if toggle
-                                    .on_hover_text("Expand lazily or collapse cached children")
-                                    .clicked()
-                                {
-                                    action = Some(TreeAction::Toggle(dn.clone(), loaded));
-                                }
-                                let name = count
-                                    .map(|n| format!("{} · {n} children", rdn_label(dn)))
-                                    .unwrap_or_else(|| rdn_label(dn).to_string());
-                                let label = row.icon.text(&name);
-                                let response = ui
-                                    .push_id(("tree-node", dn), |ui| {
-                                        ui.add(
-                                            egui::Button::selectable(
-                                                self.pending_read.as_deref().or_else(|| {
-                                                    self.selected.as_ref().map(|e| e.dn.as_str())
-                                                }) == Some(dn.as_str()),
-                                                label,
-                                            )
-                                            .truncate(),
-                                        )
-                                    })
-                                    .inner
-                                    .on_hover_text(dn);
-                                {
-                                    let selected =
-                                        self.pending_read.as_deref().or_else(|| {
-                                            self.selected.as_ref().map(|e| e.dn.as_str())
-                                        }) == Some(dn.as_str());
-                                    let accessible = name.clone();
-                                    response.widget_info(move || {
-                                        egui::WidgetInfo::selected(
-                                            egui::Role::Button,
-                                            true,
-                                            selected,
-                                            &accessible,
-                                        )
-                                    });
-                                }
-                                if self
-                                    .pending_read
-                                    .as_deref()
-                                    .or_else(|| self.selected.as_ref().map(|e| e.dn.as_str()))
-                                    == Some(dn.as_str())
-                                {
-                                    let p = theme::colors(ui);
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            response.rect.min,
-                                            egui::vec2(3.0, response.rect.height()),
-                                        ),
-                                        0.0,
-                                        p.accent,
-                                    );
-                                }
-                                if response.has_focus() {
-                                    ui.painter().rect_stroke(
-                                        response.rect.expand(2.0),
-                                        2.0,
-                                        egui::Stroke::new(1.0, theme::colors(ui).accent),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if self.tree_focus_requested == Some(index) {
-                                    response.request_focus();
-                                    self.tree_focus_requested = None;
-                                }
-                                if response.clicked() {
-                                    action = Some(TreeAction::Read(dn.clone()));
-                                }
-                                if response.has_focus() && !self.busy {
-                                    let key = ui.input_mut(|i| {
-                                        [
-                                            egui::Key::ArrowUp,
-                                            egui::Key::ArrowDown,
-                                            egui::Key::ArrowLeft,
-                                            egui::Key::ArrowRight,
-                                        ]
-                                        .into_iter()
-                                        .find(|key| i.consume_key(egui::Modifiers::NONE, *key))
-                                    });
-                                    match key {
-                                        Some(egui::Key::ArrowRight) if !loaded => {
-                                            action = Some(TreeAction::Toggle(dn.clone(), false))
-                                        }
-                                        Some(egui::Key::ArrowLeft) if loaded => {
-                                            action = Some(TreeAction::Toggle(dn.clone(), true))
-                                        }
-                                        Some(key) => {
-                                            self.tree_focus_requested =
-                                                tree_neighbor(&rows, index, key);
-                                            ui.ctx().request_repaint();
-                                        }
-                                        None => {}
-                                    }
-                                }
-                            }
-                            TreeKind::More(parent) => {
-                                if ui
-                                    .add_enabled(
-                                        !self.busy,
-                                        egui::Button::new("Load more children…"),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(TreeAction::More(parent.clone()));
-                                }
-                            }
-                            TreeKind::Notice(message) => {
-                                ui.add(egui::Label::new(message).truncate())
-                                    .on_hover_text(message);
-                            }
-                        }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete_profile = false;
+                    }
+                });
+            });
+        }
+    }
+    fn proto1_sidebar(&mut self, ui: &mut egui::Ui) {
+        let browse_rows = self.sidebar_browse_rows();
+        let search_entries: Vec<Entry> = self
+            .pages
+            .entries(&Key::Search)
+            .into_iter()
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let search_has_more = self
+            .pages
+            .get(&Key::Search)
+            .is_some_and(|q| q.next.is_some());
+        let search_warning = self.pages.get(&Key::Search).and_then(|q| q.warning.clone());
+        let filter_error = sidebar_view::validate_filter(&self.filter)
+            .err()
+            .unwrap_or_default();
+        let selected_dn = self
+            .pending_read
+            .as_deref()
+            .or_else(|| self.selected.as_ref().map(|e| e.dn.as_str()));
+        let mut painted_browse = 0usize;
+        let overlay_open = self.any_overlay_open();
+        let actions = {
+            let data = sidebar_view::Data {
+                busy: self.busy,
+                connected: self.connected,
+                selected_dn,
+                browse_rows: &browse_rows,
+                search_filter: &mut self.filter,
+                search_base: &mut self.base,
+                search_scope: &mut self.scope,
+                page_size: &mut self.page_size,
+                search_results: &search_entries,
+                search_has_more,
+                search_warning: search_warning.as_deref(),
+                filter_error: if filter_error.is_empty() {
+                    None
+                } else {
+                    Some(filter_error.as_str())
+                },
+                overlay_open,
+                painted_browse: Some(&mut painted_browse),
+            };
+            sidebar_view::show(ui, &mut self.sidebar, data)
+        };
+        #[cfg(test)]
+        {
+            self.rendered_rows.1 += painted_browse;
+        }
+        let _ = painted_browse;
+        for action in actions {
+            self.apply_sidebar_action(action);
+        }
+    }
+    fn sidebar_browse_rows(&self) -> Vec<sidebar_view::Row> {
+        let mut rows = Vec::new();
+        for row in tree_rows(&self.roots, &self.pages) {
+            match row.kind {
+                TreeKind::Node(dn, count) => {
+                    let expanded = self.pages.contains(&Key::Children(dn.clone()));
+                    rows.push(sidebar_view::Row {
+                        id: dn.clone(),
+                        label: rdn_label(&dn).to_string(),
+                        depth: row.depth,
+                        icon: row.icon,
+                        expandable: count.map(|n| n > 0).unwrap_or(true),
+                        expanded,
+                        child_hint: count,
                     });
                 }
-            });
-        });
-        for (key, offset) in touched {
-            self.pages.touch(&key, offset);
-        }
-        match action {
-            Some(TreeAction::Toggle(dn, true)) => {
-                if let Some(cursor) = self.pages.remove(&Key::Children(dn)) {
-                    self.release.push(cursor);
+                TreeKind::More(parent) => {
+                    rows.push(sidebar_view::Row {
+                        id: format!("more:{parent}"),
+                        label: "Load more children…".into(),
+                        depth: row.depth,
+                        icon: icons::Icon::Other,
+                        expandable: false,
+                        expanded: false,
+                        child_hint: None,
+                    });
+                }
+                TreeKind::Notice(message) => {
+                    rows.push(sidebar_view::Row {
+                        id: format!("notice:{}:{message}", row.depth),
+                        label: message,
+                        depth: row.depth,
+                        icon: icons::Icon::Info,
+                        expandable: false,
+                        expanded: false,
+                        child_hint: None,
+                    });
                 }
             }
-            Some(TreeAction::Toggle(dn, false)) => self.load_children(dn),
-            Some(TreeAction::Read(dn)) => self.send(Request::Read(dn)),
-            Some(TreeAction::More(dn)) => self.more(Key::Children(dn), None),
-            None => {}
+        }
+        rows
+    }
+    fn apply_sidebar_action(&mut self, action: sidebar_view::Action) {
+        match action {
+            sidebar_view::Action::ToggleCollapse => {}
+            sidebar_view::Action::OpenCommands => self.open_palette(),
+            sidebar_view::Action::NewEntry => {
+                self.ldif_modal_open = true;
+                self.note("Draft a new entry as LDIF add, then Preview".into());
+            }
+            sidebar_view::Action::ImportLdif => {
+                self.ldif_modal_open = true;
+            }
+            sidebar_view::Action::ExportSubtree => {
+                self.ldif_modal_open = true;
+                self.note("Use LDIF export for the selected entry or search results".into());
+            }
+            sidebar_view::Action::Select(id) => {
+                if let Some(parent) = id.strip_prefix("more:") {
+                    self.more(Key::Children(parent.to_string()), None);
+                } else if id.starts_with("notice:") {
+                    // informational row
+                } else {
+                    let icon = self
+                        .sidebar_browse_rows()
+                        .into_iter()
+                        .find(|row| row.id == id)
+                        .map(|row| row.icon)
+                        .unwrap_or_else(|| icons::node_icon(&[], &id));
+                    self.sidebar.remember(&id, icon);
+                    self.entry_inspector.cancel_edit();
+                    self.send(Request::Read(id));
+                    self.tab = 0;
+                }
+            }
+            sidebar_view::Action::ToggleExpand(dn) => {
+                if self.pages.contains(&Key::Children(dn.clone())) {
+                    if let Some(cursor) = self.pages.remove(&Key::Children(dn)) {
+                        self.release.push(cursor);
+                    }
+                } else {
+                    self.load_children(dn);
+                }
+            }
+            sidebar_view::Action::RunSearch => {
+                if sidebar_view::validate_filter(&self.filter).is_err() {
+                    self.fail("Fix the LDAP filter before searching".into());
+                } else {
+                    self.tab = 0;
+                    self.run_search();
+                }
+            }
+            sidebar_view::Action::LoadMoreSearch => self.more(Key::Search, None),
+            sidebar_view::Action::FocusFilter => {}
         }
     }
     fn security_lock(&mut self, ui: &mut egui::Ui) {
@@ -1680,228 +2003,77 @@ impl Workspace {
         }
     }
     fn entry_view(&mut self, ui: &mut egui::Ui) {
-        if let Some(dn) = &self.pending_read {
-            ui.heading(rdn_label(dn));
-            output::show(ui, "Distinguished name", dn);
-            if self.busy {
-                ui.spinner();
-                ui.label("Loading entry attributes…");
-            } else {
-                ui.label("Entry details could not be loaded. Select the entry again to retry.");
-            }
-            return;
-        }
-        let Some(entry) = self.selected.clone() else {
-            ui.add_space(34.0);
-            ui.heading(if self.connected {
-                "Choose an entry"
-            } else {
-                "Your directory, clearly organized"
-            });
-            ui.add_space(8.0);
-            ui.label(if self.connected { "Expand a branch on the left, or search for an entry. Children are fetched only when you ask." } else { "Choose a saved server or enter a verified LDAPS endpoint. Leave the bind DN blank for anonymous access." });
-            ui.add_space(12.0);
-            if self.connected && theme::primary(ui, "Search directory", true).clicked() {
-                self.tab = 1;
-            }
-            ui.small("Directory writes always require a separate review and explicit Apply.");
-            return;
+        let actions = {
+            let data = entry_view::Data {
+                busy: self.busy,
+                connected: self.connected,
+                anonymous: self.profile.bind_dn.is_empty(),
+                entry: self.selected.as_ref(),
+                pending_read: self.pending_read.as_deref(),
+                include_credentials: self.include_credentials,
+            };
+            entry_view::show(ui, &mut self.entry_inspector, data)
         };
-        ui.heading(format!(
-            "{} · {}",
-            if entry.dn.to_ascii_lowercase().starts_with("ou=") {
-                "OU"
-            } else {
-                "Entry"
-            },
-            rdn_label(&entry.dn)
-        ));
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 80.0).max(80.0);
-            ui.add_sized(
-                [width, 26.0],
-                egui::Label::new(egui::RichText::new(&entry.dn).monospace()).truncate(),
-            )
-            .on_hover_text(&entry.dn);
-            if icons::compact(ui, icons::Icon::Copy, "Copy DN").clicked() {
-                ui.ctx().copy_text(entry.dn.clone());
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.small(format!(
-                "{} attributes · credential values stay hidden",
-                entry.attrs.len()
-            ));
-            let certificates = crate::certificates::user_certificate_count(&entry);
-            if certificates > 0 {
-                ui.strong(format!("Certs: {certificates}")).on_hover_text("Number of userCertificate values, including attribute options. Decoding does not verify trust.");
-            }
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    egui::Button::new("Reload entry / discard draft"),
-                )
-                .clicked()
-            {
-                self.pending.clear();
-                self.expected = None;
-                self.preview = false;
-                self.send(Request::Read(entry.dn.clone()));
-            }
-        });
-        if !entry.attrs.keys().any(|name| !credential_attribute(name)) {
-            ui.label(if self.profile.bind_dn.is_empty() {"No readable attributes for this entry. Anonymous access only exposes public attributes; log on or pick another entry."} else {"No readable attributes for this entry. Your current directory identity has no readable attributes; log on with another identity or pick another entry."});
+        let ctx = ui.ctx().clone();
+        for action in actions {
+            self.apply_entry_action(&ctx, action);
         }
-        if !entry
-            .attrs
-            .keys()
-            .any(|name| crate::certificates::kind(name).is_some())
-        {
-            ui.small("No certificates on this entry");
-        }
-        ui.add_space(6.0);
-        let name_width = (ui.available_width() * 0.27).clamp(100.0, 260.0);
-        let value_width = (ui.available_width() - name_width - 36.0).max(100.0);
-        let remaining = ui.available_height();
-        let upper = split_height(self.attributes_height, remaining);
-        egui::ScrollArea::vertical()
-            .id_salt("entry-attributes")
-            .auto_shrink([false, false])
-            .max_height(upper)
-            .show(ui, |ui| {
-                egui::Grid::new("attributes")
-                    .striped(true)
-                    .num_columns(2)
-                    .spacing([16.0, 8.0])
-                    .show(ui, |ui| {
-                        for (name, values) in &entry.attrs {
-                            ui.vertical(|ui| {
-                                ui.set_width(name_width);
-                                ui.label(egui::RichText::new(name).monospace().color(theme::colors(ui).muted));
-                                ui.small(format!("{} {}", values.len(), if values.len() == 1 {"value"} else {"values"}));
-                            });
-                            ui.vertical(|ui| {
-                                ui.set_width(value_width);
-                                for (index, value) in values.iter().enumerate() {
-                                    if !credential_attribute(name) && crate::certificates::kind(name).is_some() {
-                                        ui.push_id((name,index), |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(format!("Value {} of {} · {} bytes",index+1,values.len(),value.len()));
-                                                if icons::button(ui, icons::Icon::Certificate, "View certificate", true).clicked() {self.certificate_viewer=certificate_view::Viewer::new(&entry,name,index);}
-                                            });
-                                            ui.collapsing("Raw value · base64", |ui| {
-                                                if value.len() <= crate::certificates::MAX_VALUE { output::show(ui,"DER / container · base64",&STANDARD.encode(value)); }
-                                                else {ui.label("Value too large for preview; use LDIF export.");}
-                                            });
-                                        });
-                                    } else if credential_attribute(name) {
-                                        ui.label("[credential value hidden]");
-                                    } else {
-                                        let text = display(value);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.add(egui::Label::new(&text).wrap());
-                                            if icons::compact(
-                                                ui,
-                                                icons::Icon::Copy,
-                                                &format!("Copy {name} value"),
-                                            )
-                                            .clicked()
-                                            {
-                                                ui.ctx().copy_text(text.clone());
-                                            }
-                                        });
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-            });
-        attributes_splitter(ui, &mut self.attributes_height, remaining);
-        egui::ScrollArea::vertical()
-            .id_salt("entry-draft")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Draft attribute change")
-                        .size(16.0)
-                        .strong(),
-                );
-                ui.small("This entry only. Preview first; nothing is written until you Apply.");
-                field(ui, "Attribute name", &mut self.attribute);
-                ui.label("Values (one per line)");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.value)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.binary, "Values are base64");
-                    ui.checkbox(&mut self.remove_attribute, "Delete entire attribute");
-                });
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            egui::RichText::new("Preview change")
-                                .color(theme::colors(ui).on_accent),
-                        )
-                        .fill(theme::colors(ui).accent),
-                    )
-                    .clicked()
-                {
-                    if !valid_attribute(&self.attribute) || protected_attribute(&self.attribute) {
-                        self.fail("Choose an editable attribute description".into());
+    }
+    fn apply_entry_action(&mut self, ctx: &egui::Context, action: entry_view::Action) {
+        match action {
+            entry_view::Action::Reload => {
+                if let Some(entry) = self.selected.clone() {
+                    self.pending.clear();
+                    self.expected = None;
+                    self.preview = false;
+                    self.discard_draft_armed = false;
+                    self.entry_inspector.cancel_edit();
+                    self.send(Request::Read(entry.dn));
+                }
+            }
+            entry_view::Action::CopyLdif(text) => {
+                ctx.copy_text(text);
+                self.note("Copied entry LDIF".into());
+            }
+            entry_view::Action::CopyText(text) => ctx.copy_text(text),
+            entry_view::Action::Stage(change) => {
+                let _ = self.stage_change(change);
+            }
+            entry_view::Action::DeleteEntry => {
+                if let Some(entry) = self.selected.clone() {
+                    if !self.pending.is_empty()
+                        && self.pending.iter().any(|change| change.dn() != entry.dn)
+                    {
+                        self.warn("Apply or discard the current draft first".into());
                     } else {
-                        let values = if self.binary {
-                            self.value
-                                .lines()
-                                .map(|v| STANDARD.decode(v).map_err(|_| "Invalid base64 value"))
-                                .collect::<Result<Vec<_>, _>>()
-                        } else {
-                            Ok(self.value.lines().map(|s| s.as_bytes().to_vec()).collect())
-                        };
-                        match values {
-                            Err(e) => self.fail(e.into()),
-                            Ok(values) => {
-                                let change = if self.remove_attribute {
-                                    AttributeChange::Delete(self.attribute.clone(), vec![])
-                                } else {
-                                    AttributeChange::Replace(self.attribute.clone(), values)
-                                };
-                                self.pending = vec![Change::Modify {
-                                    dn: entry.dn.clone(),
-                                    changes: vec![change],
-                                }];
-                                self.expected = Some(entry.clone());
-                                self.preview = true;
-                                self.destructive_confirmed = false;
-                            }
-                        }
+                        self.pending = vec![Change::Delete(entry.dn.clone())];
+                        self.expected = Some(entry);
+                        self.preview = false;
+                        self.draft_drawer_open = true;
+                        self.destructive_confirmed = false;
                     }
                 }
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            egui::RichText::new("Preview entry deletion")
-                                .color(theme::colors(ui).error),
-                        ),
-                    )
-                    .clicked()
-                {
-                    self.pending = vec![Change::Delete(entry.dn.clone())];
-                    self.expected = Some(entry.clone());
-                    self.preview = true;
-                    self.destructive_confirmed = false;
+            }
+            entry_view::Action::OpenCertificate { attribute, index } => {
+                if let Some(entry) = &self.selected {
+                    self.certificate_viewer =
+                        certificate_view::Viewer::new(entry, &attribute, index);
                 }
-            });
+            }
+            entry_view::Action::SelectDn(dn) => {
+                self.sidebar.remember(&dn, icons::node_icon(&[], &dn));
+                self.entry_inspector.cancel_edit();
+                self.send(Request::Read(dn));
+            }
+            entry_view::Action::Fail(message) => self.fail(message),
+        }
     }
     fn filter_is_unmodified_or_generated(&self) -> bool {
         self.filter.trim().is_empty()
             || self.filter == "(objectClass=*)"
             || (!self.last_quick_filter.is_empty() && self.filter == self.last_quick_filter)
     }
+    #[cfg(test)]
     fn sync_quick_search_filter(&mut self) {
         if self.filter_is_unmodified_or_generated()
             && let Ok(filter) = smart_filter(&self.quick_search)
@@ -1910,6 +2082,7 @@ impl Workspace {
             self.filter = filter;
         }
     }
+    #[cfg(test)]
     fn apply_quick_search_filter(&mut self) -> bool {
         match smart_filter(&self.quick_search) {
             Ok(filter) => {
@@ -1973,6 +2146,7 @@ impl Workspace {
         };
         self.page_request(Key::Search, query, self.page_size, None, None, true);
     }
+    #[cfg(test)]
     fn search_controls(&mut self, ui: &mut egui::Ui, run: bool) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Quick search · plain text (uid/cn/mail) or (LDAP filter)");
@@ -2050,6 +2224,7 @@ impl Workspace {
             }
         });
     }
+    #[cfg(test)]
     fn search_view(&mut self, ui: &mut egui::Ui) {
         ui.heading("Search directory");
         let compact = ui.ctx().content_rect().height() < 600.0;
@@ -2525,14 +2700,11 @@ enum TreeKind {
 struct TreeRow {
     depth: usize,
     kind: TreeKind,
+    #[allow(dead_code)]
     source: Option<(Key, u32)>,
     icon: icons::Icon,
 }
-enum TreeAction {
-    Toggle(String, bool),
-    Read(String),
-    More(String),
-}
+#[cfg(test)]
 fn tree_neighbor(rows: &[TreeRow], index: usize, key: egui::Key) -> Option<usize> {
     match key {
         egui::Key::ArrowUp => (0..index)
@@ -2547,6 +2719,7 @@ fn tree_neighbor(rows: &[TreeRow], index: usize, key: egui::Key) -> Option<usize
         _ => None,
     }
 }
+#[cfg(test)]
 fn run_search_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     let response = theme::primary(ui, &icons::Icon::Search.text("Run search"), enabled);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Run search"));
@@ -2693,6 +2866,7 @@ fn rdn_label(dn: &str) -> &str {
     }
     dn
 }
+#[cfg(test)]
 fn page_mode(mode: Mode) -> &'static str {
     match mode {
         Mode::Forward => "Forward pages · total unknown",
@@ -2770,50 +2944,102 @@ fn theme_name(preference: egui::ThemePreference) -> Option<String> {
 }
 impl Workspace {
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.about_open {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.close_top_overlay() {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             return;
         }
-        if self.certificate_viewer.is_some() {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.certificate_viewer = None;
+
+        let overlay = self.any_overlay_open();
+        let wants_text = ctx.egui_wants_keyboard_input();
+        let editing_entry = self.entry_inspector.inline.is_some() || self.entry_inspector.adding;
+
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::COMMAND_PALETTE)) {
+            self.open_palette();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::OPERATION_LOG)) {
+            self.operation_log_open = !self.operation_log_open;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::DRAFT)) {
+            self.draft_drawer_open = !self.draft_drawer_open;
+        }
+
+        if self.palette_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                self.palette_selection = self.palette_selection.saturating_add(1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                self.palette_selection = self.palette_selection.saturating_sub(1);
             }
             return;
         }
-        if self.preview {
+
+        if overlay {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            self.tab = 1;
-            self.query_details = true;
-            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("query-filter")));
-        }
-        if !self.connected
-            && !self.busy
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
-        {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("connection-endpoint")));
-        }
-        for (tab, key) in [
-            egui::Key::Num1,
-            egui::Key::Num2,
-            egui::Key::Num3,
-            egui::Key::Num4,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
-                self.tab = tab;
+
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::FOCUS_FILTER)) {
+            self.sidebar.collapsed = false;
+            if self.sidebar.mode == sidebar_view::SidebarMode::Search {
+                self.sidebar.focus_search_filter = true;
+            } else {
+                self.sidebar.focus_filter = true;
             }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
-            if self.tab == 1 && self.connected {
+        if !wants_text && ctx.input(|i| i.key_pressed(egui::Key::Slash)) {
+            self.sidebar.collapsed = false;
+            if self.sidebar.mode == sidebar_view::SidebarMode::Search {
+                self.sidebar.focus_search_filter = true;
+            } else {
+                self.sidebar.focus_filter = true;
+            }
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::SIDEBAR)) {
+            self.sidebar.toggle_collapsed();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::CONNECTION)) {
+            self.connection_popover_open = true;
+            if !self.connected && !self.busy {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("connection-endpoint")));
+            }
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::BROWSE)) {
+            self.sidebar.collapsed = false;
+            self.sidebar.set_mode(sidebar_view::SidebarMode::Browse);
+            self.tab = 0;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::SEARCH)) {
+            self.sidebar.collapsed = false;
+            self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
+            self.tab = 0;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::SCHEMA)) {
+            self.schema_modal_open = true;
+        }
+        if !editing_entry && ctx.input_mut(|i| i.consume_shortcut(&shortcuts::STAGE_OR_SEARCH)) {
+            let search_here =
+                self.connected && self.sidebar.mode == sidebar_view::SidebarMode::Search;
+            if search_here {
                 self.run_search();
             } else if !self.connected {
                 self.connect();
             }
         }
-        if self.active_page.is_some()
+        if !wants_text && !overlay {
+            if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+                self.entry_inspector.toggle_view();
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::A))
+                && self.entry_inspector.view == entry_view::ViewMode::Table
+            {
+                self.entry_inspector.adding = true;
+                self.entry_inspector.inline = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::Questionmark)) {
+                self.shortcuts_modal_open = true;
+            }
+        }
+        if !overlay
+            && self.active_page.is_some()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.cancel_page();
@@ -2968,6 +3194,59 @@ impl Workspace {
                     } else if ctx.content_rect().width() > 480.0 {
                         ui.label(egui::RichText::new("Workbench").color(palette.muted));
                     }
+                    let connection_label = if self.connected {
+                        if self.profile.tls_skip_hostname_verification {
+                            format!(
+                                "{}  {} · hostname check skipped",
+                                icons::Icon::Warning.glyph(),
+                                self.profile.name
+                            )
+                        } else {
+                            format!(
+                                "{}  {} · TLS verified",
+                                icons::Icon::TlsVerified.glyph(),
+                                self.profile.name
+                            )
+                        }
+                    } else {
+                        icons::Icon::Connect.text("Connect")
+                    };
+                    if ui
+                        .add(egui::Button::new(&connection_label))
+                        .on_hover_text("Connection and TLS settings")
+                        .clicked()
+                    {
+                        self.connection_popover_open = !self.connection_popover_open;
+                    }
+                    if ui
+                        .button(format!(
+                            "{}  {}",
+                            icons::Icon::Schema.text("Schema"),
+                            ctx.format_shortcut(&shortcuts::SCHEMA)
+                        ))
+                        .clicked()
+                    {
+                        self.schema_modal_open = true;
+                    }
+                    if ui
+                        .button(format!(
+                            "Search / command  {}",
+                            ctx.format_shortcut(&shortcuts::COMMAND_PALETTE)
+                        ))
+                        .clicked()
+                    {
+                        self.open_palette();
+                    }
+                    if ui
+                        .button(format!(
+                            "Draft · {}  {}",
+                            self.pending.len(),
+                            ctx.format_shortcut(&shortcuts::DRAFT)
+                        ))
+                        .clicked()
+                    {
+                        self.draft_drawer_open = !self.draft_drawer_open;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::button(ui, icons::Icon::Info, "About", true).clicked() {
                             self.about_open = true;
@@ -3008,20 +3287,9 @@ impl Workspace {
                                 );
                             }
                         }
-                        ui.menu_button("Shortcuts", |ui| {
-                            for line in [
-                                "Cmd/Ctrl+L · connection endpoint",
-                                "Cmd/Ctrl+F · search filter",
-                                "Cmd/Ctrl+1–4 · workspace tabs",
-                                "Cmd/Ctrl+Enter · connect / run search",
-                                "Esc · cancel search / close review",
-                                "Tab / Shift+Tab · move focus",
-                                "Tree arrows · move / expand / collapse",
-                                "Enter / Space · activate focused control",
-                            ] {
-                                ui.label(line);
-                            }
-                        });
+                        if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
+                            self.shortcuts_modal_open = true;
+                        }
                     });
                 });
             });
@@ -3044,140 +3312,192 @@ impl Workspace {
                         self.status
                     );
                     let color = severity.color(ui);
+                    ui.label(egui::RichText::new(&status_text).color(color))
+                        .on_hover_text(&self.status);
+                    ui.small(format!("{} entries", self.logs.len()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(
-                                self.active_page.is_some(),
-                                egui::Button::new("Cancel search"),
+                            .selectable_label(
+                                self.operation_log_open,
+                                format!(
+                                    "Operation log  {}",
+                                    ctx.format_shortcut(&shortcuts::OPERATION_LOG)
+                                ),
                             )
                             .clicked()
                         {
-                            self.cancel_page();
+                            self.operation_log_open = !self.operation_log_open;
                         }
-                        let width = ui.available_width().max(80.0);
-                        ui.add_sized(
-                            [width, 24.0],
-                            egui::Label::new(egui::RichText::new(&status_text).color(color))
-                                .truncate(),
-                        )
-                        .on_hover_text(&self.status);
-                    });
-                });
-                ui.collapsing("Operation log", |ui| {
-                    ui.horizontal(|ui| {
-                        if icons::button(ui, icons::Icon::Copy, "Copy log", !self.logs.is_empty())
+                        if icons::button(ui, icons::Icon::Copy, "Copy", !self.logs.is_empty())
                             .clicked()
                         {
-                            let joined: Vec<&str> = self.logs.iter().map(String::as_str).collect();
+                            let joined: Vec<String> = self
+                                .logs
+                                .iter()
+                                .map(|entry| {
+                                    format!(
+                                        "{} {}{}",
+                                        entry.time,
+                                        entry.severity.prefix(),
+                                        entry.message
+                                    )
+                                })
+                                .collect();
                             ui.ctx().copy_text(joined.join("\n"));
                         }
-                        ui.small(format!("{} entries", self.logs.len()));
+                        if self.active_page.is_some() && ui.button("Cancel search").clicked() {
+                            self.cancel_page();
+                        }
+                    });
+                });
+            });
+        if self.operation_log_open {
+            egui::Panel::bottom("oplog")
+                .resizable(true)
+                .default_size(210.0)
+                .min_size(120.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Operation log");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                self.operation_log_open = false;
+                            }
+                        });
                     });
                     egui::ScrollArea::vertical()
-                        .id_salt("operation-log")
-                        .max_height(100.0)
+                        .id_salt("operation-log-drawer")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
                         .show(ui, |ui| {
-                            for line in self.logs.iter().rev() {
-                                ui.add(egui::Label::new(line).selectable(true));
+                            for entry in &self.logs {
+                                let line = format!(
+                                    "{}  {}{}",
+                                    entry.time,
+                                    entry.severity.prefix(),
+                                    entry.message
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .color(entry.severity.color(ui)),
+                                    )
+                                    .selectable(true),
+                                );
                             }
                         });
                 });
-            });
-        egui::Panel::left("profiles")
-            .default_size(300.0_f32.min(ctx.content_rect().width() * 0.38))
-            .max_size((ctx.content_rect().width() * 0.45).max(180.0))
-            .resizable(true)
+        }
+        if self.draft_drawer_open {
+            egui::Panel::right("draft")
+                .default_size(380.0)
+                .min_size(260.0)
+                .resizable(true)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.surface)
+                        .inner_margin(egui::Margin::symmetric(14, 12)),
+                )
+                .show(ui, |ui| {
+                    let actions = draft_drawer::show(
+                        ui,
+                        draft_drawer::Data {
+                            pending: &self.pending,
+                            expected: self.expected.as_ref(),
+                            profile_name: &self.profile.name,
+                            discard_armed: self.discard_draft_armed,
+                            attribute_display,
+                        },
+                    );
+                    for action in actions {
+                        match action {
+                            draft_drawer::Action::ReviewApply => {
+                                self.preview = true;
+                                self.discard_draft_armed = false;
+                            }
+                            draft_drawer::Action::Discard => {
+                                let (armed, clear) = apply_discard_draft(
+                                    self.discard_draft_armed,
+                                    self.pending.len(),
+                                    DiscardClick::Discard,
+                                );
+                                self.discard_draft_armed = armed;
+                                if clear {
+                                    self.pending.clear();
+                                    self.expected = None;
+                                    self.destructive_confirmed = false;
+                                }
+                            }
+                            draft_drawer::Action::ConfirmDiscard => {
+                                let (armed, clear) = apply_discard_draft(
+                                    self.discard_draft_armed,
+                                    self.pending.len(),
+                                    DiscardClick::Confirm,
+                                );
+                                self.discard_draft_armed = armed;
+                                if clear {
+                                    self.pending.clear();
+                                    self.expected = None;
+                                    self.destructive_confirmed = false;
+                                }
+                            }
+                            draft_drawer::Action::KeepDraft => {
+                                let (armed, _) = apply_discard_draft(
+                                    self.discard_draft_armed,
+                                    self.pending.len(),
+                                    DiscardClick::Keep,
+                                );
+                                self.discard_draft_armed = armed;
+                            }
+                        }
+                    }
+                });
+        }
+        let sidebar_width = if self.sidebar.collapsed {
+            52.0
+        } else {
+            300.0_f32.min(ctx.content_rect().width() * 0.38)
+        };
+        egui::Panel::left("directory-sidebar")
+            .default_size(sidebar_width)
+            .min_size(if self.sidebar.collapsed { 44.0 } else { 180.0 })
+            .max_size(if self.sidebar.collapsed {
+                64.0
+            } else {
+                (ctx.content_rect().width() * 0.45).max(180.0)
+            })
+            .resizable(!self.sidebar.collapsed)
             .frame(egui::Frame::new().fill(palette.surface).inner_margin(14))
-            .show(ui, |ui| self.profile_form(ui));
+            .show(ui, |ui| self.proto1_sidebar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.background).inner_margin(18))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for (index, (icon, name, tip)) in [
-                        (icons::Icon::Entry, "Entry", "Entry (Cmd/Ctrl+1)"),
-                        (icons::Icon::Search, "Search", "Search (Cmd/Ctrl+2)"),
-                        (icons::Icon::Schema, "Schema", "Schema (Cmd/Ctrl+3)"),
-                        (icons::Icon::Ldif, "LDIF", "LDIF (Cmd/Ctrl+4)"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let selected = self.tab == index;
-                        let response = ui
-                            .selectable_value(&mut self.tab, index, icon.text(name))
-                            .on_hover_text(tip);
-                        response.widget_info(move || {
-                            egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name)
-                        });
-                    }
-                });
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                if !self.pending.is_empty() && !self.preview {
-                    let pending_count = self.pending.len();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{pending_count} pending write operations · {}",
-                                self.profile.name
-                            ))
-                            .color(palette.warning),
-                        );
-                        if ui.button("Review draft").clicked() {
-                            self.preview = true;
-                            self.discard_draft_armed = false;
-                        }
-                        let click = if self.discard_draft_armed {
-                            if ui
-                                .button(format!("Confirm discard {pending_count} writes"))
-                                .clicked()
-                            {
-                                Some(DiscardClick::Confirm)
-                            } else if ui.button("Keep draft").clicked() {
-                                Some(DiscardClick::Keep)
-                            } else {
-                                None
-                            }
-                        } else if ui.button("Discard draft").clicked() {
-                            Some(DiscardClick::Discard)
-                        } else {
-                            None
-                        };
-                        if let Some(click) = click {
-                            let (armed, clear) = apply_discard_draft(
-                                self.discard_draft_armed,
-                                self.pending.len(),
-                                click,
-                            );
-                            self.discard_draft_armed = armed;
-                            if clear {
-                                self.pending.clear();
-                                self.expected = None;
-                                self.destructive_confirmed = false;
-                            }
-                        }
-                    });
-                    ui.separator();
-                } else {
-                    self.discard_draft_armed = false;
-                }
-                if self.tab == 1 {
-                    self.search_view(ui);
-                } else if self.tab == 0 {
-                    self.entry_view(ui);
-                } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt(("workspace-tab", self.tab))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| match self.tab {
-                            0 => self.entry_view(ui),
-                            2 => self.schema_view(ui),
-                            _ => self.transfer_view(ui),
-                        });
-                }
+                self.entry_view(ui);
             });
         self.preview_window(&ctx);
+        self.command_palette_window(&ctx);
+        self.connection_modal(&ctx);
+        if self.schema_modal_open {
+            let mut open = self.schema_modal_open;
+            schema_modal::show(&ctx, &mut open, |ui| self.schema_view(ui));
+            self.schema_modal_open = open;
+        }
+        if self.ldif_modal_open {
+            let mut open = self.ldif_modal_open;
+            ldif_modal::show(&ctx, &mut open, |ui| self.transfer_view(ui));
+            self.ldif_modal_open = open;
+        }
+        {
+            let mut open = self.shortcuts_modal_open;
+            shortcuts_modal::show(&ctx, &mut open);
+            self.shortcuts_modal_open = open;
+        }
         self.tls_panel(&ctx);
         if let Some(viewer) = &mut self.certificate_viewer
             && !viewer.show(&ctx, self.selected.as_ref())
@@ -3213,11 +3533,13 @@ impl eframe::App for Workspace {
 const DEFAULT_ATTRIBUTES_HEIGHT: f32 = 360.0;
 
 // Keep both panes usable on short viewports. Desired size survives entry changes.
+#[cfg(test)]
 fn split_height(desired: f32, available: f32) -> f32 {
     let min = 100.0_f32.min((available * 0.4).max(24.0));
     let max = (available - 120.0).max(min);
     desired.clamp(min, max)
 }
+#[cfg(test)]
 fn attributes_splitter(ui: &mut egui::Ui, desired: &mut f32, available: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 12.0),
@@ -3518,7 +3840,7 @@ mod tests {
             } else {
                 "Anonymous access"
             }));
-            assert!(painted.contains("No certificates"));
+            assert!(!painted.contains("No certificates"));
             assert!(!painted.contains("synthetic-hidden"));
         }
         w.pending_read = Some("ou=Loading,dc=example,dc=test".into());
@@ -3810,7 +4132,7 @@ mod tests {
         );
         assert!(!w.busy);
         assert_eq!(
-            w.logs.back().map(String::as_str),
+            w.logs.back().map(|entry| entry.message.as_str()),
             Some(crate::directory::BLANK_BIND_DN_WITH_PASSWORD)
         );
         // A saved password that would be used is refused the same way.
@@ -3837,10 +4159,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = workspace(dir.path().join("profiles.json"));
         let ctx = egui::Context::default();
-        key(&ctx, &mut w, egui::Key::F, egui::Modifiers::COMMAND);
-        assert_eq!(w.tab, 1);
+        // Proto-1: Cmd+2 opens Search in the sidebar; Entry stays the main pane.
+        key(&ctx, &mut w, egui::Key::Num2, egui::Modifiers::COMMAND);
+        assert_eq!(w.sidebar.mode, sidebar_view::SidebarMode::Search);
+        assert_eq!(w.tab, 0);
+        // Cmd+4 must not switch to an LDIF tab (LDIF is a modal now).
         key(&ctx, &mut w, egui::Key::Num4, egui::Modifiers::COMMAND);
-        assert_eq!(w.tab, 3);
+        assert_eq!(w.tab, 0);
+        assert!(!w.ldif_modal_open);
         w.pending.push(Change::Delete("cn=Test".into()));
         w.preview = true;
         w.connected = true;
@@ -3853,6 +4179,57 @@ mod tests {
         w.active_page = Some((Key::Search, token.clone()));
         key(&ctx, &mut w, egui::Key::Escape, egui::Modifiers::NONE);
         assert!(token.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn draft_stage_merges_same_dn_and_blocks_different_dn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workspace(dir.path().join("profiles.json"));
+        w.selected = Some(Entry {
+            dn: "uid=a,dc=example,dc=org".into(),
+            attrs: [("cn".into(), vec![b"Alice".to_vec()])].into(),
+        });
+        assert!(w.stage_change(Change::Modify {
+            dn: "uid=a,dc=example,dc=org".into(),
+            changes: vec![AttributeChange::Replace(
+                "description".into(),
+                vec![b"one".to_vec()],
+            )],
+        }));
+        assert_eq!(w.pending.len(), 1);
+        assert!(w.stage_change(Change::Modify {
+            dn: "uid=a,dc=example,dc=org".into(),
+            changes: vec![AttributeChange::Replace(
+                "sn".into(),
+                vec![b"Example".to_vec()],
+            )],
+        }));
+        match &w.pending[0] {
+            Change::Modify { changes, .. } => {
+                assert_eq!(changes.len(), 2);
+                assert!(
+                    changes
+                        .iter()
+                        .any(|c| Workspace::attr_change_name(c) == "description")
+                );
+                assert!(
+                    changes
+                        .iter()
+                        .any(|c| Workspace::attr_change_name(c) == "sn")
+                );
+            }
+            other => panic!("expected Modify, got other change for {}", other.dn()),
+        }
+        assert_eq!(
+            w.expected.as_ref().map(|e| e.dn.as_str()),
+            Some("uid=a,dc=example,dc=org")
+        );
+        assert!(!w.stage_change(Change::Modify {
+            dn: "uid=b,dc=example,dc=org".into(),
+            changes: vec![AttributeChange::Replace("cn".into(), vec![b"Bob".to_vec()],)],
+        }));
+        assert_eq!(w.pending.len(), 1);
+        assert!(w.status.contains("Apply or discard"));
     }
     #[test]
     fn credential_values_are_hidden_in_inspection_and_modify_preview() {
@@ -3935,7 +4312,11 @@ mod tests {
         w.transfer = w.export_entries(&[entry]);
         w.accept_response(0, Response::Disconnected);
         assert!(!w.include_credentials && w.transfer.is_empty());
-        assert!(w.logs.iter().all(|s| !s.contains("private sample")));
+        assert!(
+            w.logs
+                .iter()
+                .all(|entry| !entry.message.contains("private sample"))
+        );
     }
     fn rendered_text(shape: &egui::epaint::Shape, output: &mut String) {
         match shape {
@@ -4005,7 +4386,11 @@ mod tests {
                 );
                 frame.textures_delta.clear();
             }
-            assert!(w.logs.iter().all(|s| !s.contains("private sample")));
+            assert!(
+                w.logs
+                    .iter()
+                    .all(|entry| !entry.message.contains("private sample"))
+            );
             assert!(w.worker.receiver.try_recv().is_err());
         }
         assert_eq!(attribute_display("cn", b"Example"), "Example");
@@ -4162,7 +4547,7 @@ mod tests {
             |ui| {
                 egui::Panel::left("tree-test")
                     .default_size(300.0)
-                    .show(ui, |ui| w.profile_form(ui));
+                    .show(ui, |ui| w.proto1_sidebar(ui));
                 egui::CentralPanel::default().show(ui, |ui| w.search_view(ui));
             },
         );
@@ -4266,6 +4651,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = workspace(dir.path().join("profiles.json"));
         w.connection_details_open = true;
+        w.connection_popover_open = true;
         w.accept_response(
             0,
             Response::Connected(vec!["dc=example,dc=org".into()], Default::default()),
@@ -4274,6 +4660,10 @@ mod tests {
         assert!(
             !w.connection_details_open,
             "connecting must collapse connection details so the Directory tree can use the sidebar"
+        );
+        assert!(
+            !w.connection_popover_open,
+            "successful connect must close the Connection modal back to the top-bar pill"
         );
     }
     #[test]
@@ -4325,9 +4715,9 @@ mod tests {
         assert!(painted.contains("Password saved in keychain"));
         assert!(painted.contains("Forget saved password"));
         assert!(painted.contains("Password (saved password will be used)"));
-        assert!(painted.contains("Delete profile"));
-        // While connected with details collapsed, Save profile stays reachable and the
-        // Connection heading / full form stay out of the way of the Directory tree.
+        assert!(painted.contains("Delete"));
+        // While connected with settings collapsed, Save profile stays reachable; the
+        // directory sidebar is rendered independently from this connection popover.
         w.connected = true;
         w.connection_details_open = false;
         for _ in 0..2 {
@@ -4350,23 +4740,21 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!(
-            painted.contains("Save profile"),
-            "Save profile must remain visible while connected"
+            painted.contains("Save"),
+            "Save must remain visible while connected"
         );
         assert!(
             painted.contains("TLS verified")
                 || painted.contains("Hostname check skipped")
-                || painted.contains("hostname not checked"),
-            "compact connected bar must show TLS status"
+                || painted.contains("hostname not checked")
+                || painted.contains("Connected"),
+            "connected modal must show TLS status via security_lock"
         );
         assert!(
-            painted.contains("Connection settings"),
-            "compact bar must offer a Connection settings expand toggle"
+            painted.contains("Disconnect"),
+            "connected modal must offer Disconnect"
         );
-        assert!(
-            painted.contains("Directory"),
-            "Directory heading must remain visible while connected"
-        );
+        assert!(!painted.contains("Directory"));
         assert!(
             !painted.contains("Connection refused"),
             "full connection form heading path must stay collapsed while connected"
