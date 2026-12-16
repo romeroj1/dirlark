@@ -1,9 +1,11 @@
 mod about;
 mod certificate_view;
+mod command_palette;
 #[cfg(debug_assertions)]
 pub mod evidence;
 mod icons;
 mod output;
+mod schema_modal;
 mod theme;
 use crate::{
     directory::{Request, Response, Worker},
@@ -134,6 +136,12 @@ pub struct Workspace {
     connected: bool,
     appearance: egui::ThemePreference,
     about_open: bool,
+    palette_open: bool,
+    palette_query: String,
+    palette_selection: usize,
+    schema_modal_open: bool,
+    operation_log_open: bool,
+    draft_drawer_open: bool,
     /// Show updater feedback in the header pill (menu check or in-pill retry).
     update_feedback: bool,
     /// User dismissed the quiet "up to date" / disabled pill until the next check.
@@ -168,6 +176,7 @@ pub struct Workspace {
     /// When connected, connection fields stay collapsed so the Directory tree
     /// can use the full left-sidebar height. Expand to edit/save the profile.
     connection_details_open: bool,
+    connection_popover_open: bool,
     tls_selected: usize,
     tls_pem_path: String,
     tls_pem_path_focused: bool,
@@ -204,6 +213,176 @@ pub struct Workspace {
     rendered_rows: (usize, usize),
 }
 impl Workspace {
+    #[allow(deprecated)]
+    fn command_palette_window(&mut self, ctx: &egui::Context) {
+        if !self.palette_open {
+            return;
+        }
+        let mut chosen = None;
+        let mut chosen_dn = None;
+        egui::Modal::new(egui::Id::new("command-palette")).show(ctx, |ui| {
+            ui.set_width(ctx.content_rect().width().min(600.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.palette_query)
+                    .hint_text("Type a command or jump to a cached DN…")
+                    .desired_width(f32::INFINITY),
+            );
+            let query = self.palette_query.trim();
+            let command_query = query.strip_prefix('>').unwrap_or(query).trim();
+            let mut matches: Vec<_> = command_palette::COMMANDS
+                .iter()
+                .filter_map(|(command, name, key)| {
+                    command_palette::fuzzy_score(command_query, name)
+                        .map(|score| (*command, *name, *key, score))
+                })
+                .collect();
+            matches.sort_by_key(|(_, _, _, score)| std::cmp::Reverse(*score));
+            let mut destinations = Vec::new();
+            if !query.is_empty() && !query.starts_with('>') {
+                if let Some(entry) = &self.selected {
+                    destinations.push(entry.dn.clone());
+                }
+                for key in self.pages.keys() {
+                    for (_, entry) in self.pages.entries(key) {
+                        destinations.push(entry.dn.clone());
+                    }
+                }
+                destinations.sort();
+                destinations.dedup();
+                destinations.retain(|dn| {
+                    dn.to_ascii_lowercase()
+                        .contains(&query.to_ascii_lowercase())
+                });
+            }
+            if query.starts_with('/') {
+                ui.label("Filter query · open Search and enter the filter to run it.");
+                if ui
+                    .button(format!(
+                        "Search filter {}",
+                        query.trim_start_matches('/').trim()
+                    ))
+                    .clicked()
+                {
+                    self.tab = 1;
+                    self.quick_search = query.trim_start_matches('/').trim().to_owned();
+                    self.filter = self.quick_search.clone();
+                    self.query_details = true;
+                    chosen = Some(None);
+                }
+            } else {
+                self.palette_selection =
+                    self.palette_selection.min(matches.len().saturating_sub(1));
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for (index, (command, name, key, _)) in matches.iter().take(10).enumerate()
+                        {
+                            if ui
+                                .selectable_label(
+                                    self.palette_selection == index,
+                                    format!("{name}    {key}"),
+                                )
+                                .clicked()
+                            {
+                                chosen = Some(Some(*command));
+                            }
+                        }
+                        for dn in destinations.iter().take(8) {
+                            if ui
+                                .selectable_label(false, egui::RichText::new(dn).monospace())
+                                .clicked()
+                            {
+                                chosen_dn = Some(dn.clone());
+                            }
+                        }
+                    });
+            }
+            ui.separator();
+            ui.small("↑ / ↓ navigate · Enter run · Esc close");
+            if ui.input(|i| i.key_pressed(egui::Key::Enter))
+                && let Some((command, _, _, _)) =
+                    matches.get(self.palette_selection.min(matches.len().saturating_sub(1)))
+            {
+                chosen = Some(Some(*command));
+            }
+        });
+        if let Some(dn) = chosen_dn {
+            self.palette_open = false;
+            let cached = self.pages.keys().find_map(|key| {
+                self.pages
+                    .entries(key)
+                    .into_iter()
+                    .find_map(|(_, entry)| (entry.dn == dn).then(|| entry.clone()))
+            });
+            if let Some(entry) = cached {
+                self.selected = Some(entry);
+                self.tab = 0;
+            } else {
+                self.send(Request::Read(dn));
+            }
+        }
+        if let Some(action) = chosen {
+            self.palette_open = false;
+            match action {
+                Some(command_palette::Command::Browse) => self.tab = 0,
+                Some(command_palette::Command::Search) => {
+                    self.tab = 1;
+                    self.query_details = true;
+                }
+                Some(command_palette::Command::Schema) => self.schema_modal_open = true,
+                Some(command_palette::Command::Ldif) => self.tab = 3,
+                Some(command_palette::Command::Connection) => {
+                    self.connection_details_open = !self.connection_details_open;
+                }
+                Some(command_palette::Command::Draft) => {
+                    self.draft_drawer_open = !self.draft_drawer_open
+                }
+                Some(command_palette::Command::OperationLog) => {
+                    self.operation_log_open = !self.operation_log_open
+                }
+                Some(command_palette::Command::Theme) => {
+                    self.appearance = if self.appearance == egui::ThemePreference::Dark {
+                        egui::ThemePreference::Light
+                    } else {
+                        egui::ThemePreference::Dark
+                    };
+                    ctx.set_theme(self.appearance);
+                }
+                Some(command_palette::Command::About) => self.about_open = true,
+                None => {
+                    let query = self.palette_query.to_ascii_lowercase();
+                    let target = self
+                        .selected
+                        .as_ref()
+                        .map(|entry| entry.dn.clone())
+                        .filter(|dn| dn.to_ascii_lowercase().contains(&query))
+                        .or_else(|| {
+                            self.pages.keys().find_map(|key| {
+                                self.pages
+                                    .entries(key)
+                                    .into_iter()
+                                    .map(|(_, e)| e.dn.clone())
+                                    .find(|dn| dn.to_ascii_lowercase().contains(&query))
+                            })
+                        });
+                    if let Some(dn) = target {
+                        let cached = self.pages.keys().find_map(|key| {
+                            self.pages
+                                .entries(key)
+                                .into_iter()
+                                .find_map(|(_, entry)| (entry.dn == dn).then(|| entry.clone()))
+                        });
+                        if let Some(entry) = cached {
+                            self.selected = Some(entry);
+                            self.tab = 0;
+                        } else {
+                            self.send(Request::Read(dn));
+                        }
+                    }
+                }
+            }
+        }
+    }
     fn clear_tls_for_profile_edit(
         &mut self,
         old_endpoint: &str,
@@ -332,6 +511,12 @@ impl Workspace {
             connected: false,
             appearance,
             about_open: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selection: 0,
+            schema_modal_open: false,
+            operation_log_open: false,
+            draft_drawer_open: false,
             update_feedback: false,
             update_pill_dismissed: false,
             discard_draft_armed: false,
@@ -362,6 +547,7 @@ impl Workspace {
             tls_capture: None,
             tls_panel_open: false,
             connection_details_open: false,
+            connection_popover_open: false,
             tls_selected: 0,
             tls_pem_path: String::new(),
             tls_pem_path_focused: false,
@@ -2782,6 +2968,32 @@ impl Workspace {
         if self.preview {
             return;
         }
+        if self.schema_modal_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.schema_modal_open = false;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.palette_open = true;
+            self.palette_query.clear();
+            self.palette_selection = 0;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
+            self.operation_log_open = !self.operation_log_open;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D)) {
+            self.draft_drawer_open = !self.draft_drawer_open;
+        }
+        if self.palette_open {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.palette_open = false;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                self.palette_selection = self.palette_selection.saturating_add(1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                self.palette_selection = self.palette_selection.saturating_sub(1);
+            }
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
             self.tab = 1;
             self.query_details = true;
@@ -2803,7 +3015,11 @@ impl Workspace {
         .enumerate()
         {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
-                self.tab = tab;
+                if tab == 2 {
+                    self.schema_modal_open = true;
+                } else {
+                    self.tab = tab;
+                }
             }
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
@@ -2968,6 +3184,37 @@ impl Workspace {
                     } else if ctx.content_rect().width() > 480.0 {
                         ui.label(egui::RichText::new("Workbench").color(palette.muted));
                     }
+                    let connection_label = if self.connected {
+                        let tls = if self.profile.tls_skip_hostname_verification {
+                            "⚠ hostname check skipped"
+                        } else {
+                            "· TLS verified"
+                        };
+                        format!("● {} {tls}", self.profile.name)
+                    } else {
+                        "○ Connect".to_owned()
+                    };
+                    if ui
+                        .button(connection_label)
+                        .on_hover_text("Connection and TLS settings")
+                        .clicked()
+                    {
+                        self.connection_popover_open = !self.connection_popover_open;
+                    }
+                    if ui.button("Ω Schema  ⌘3").clicked() {
+                        self.schema_modal_open = true;
+                    }
+                    if ui.button("Search / command  ⌘K").clicked() {
+                        self.palette_open = true;
+                        self.palette_query.clear();
+                        self.palette_selection = 0;
+                    }
+                    if ui
+                        .button(format!("Draft · {}  ⌘D", self.pending.len()))
+                        .clicked()
+                    {
+                        self.draft_drawer_open = !self.draft_drawer_open;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icons::button(ui, icons::Icon::Info, "About", true).clicked() {
                             self.about_open = true;
@@ -3063,7 +3310,27 @@ impl Workspace {
                         .on_hover_text(&self.status);
                     });
                 });
-                ui.collapsing("Operation log", |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            self.operation_log_open,
+                            format!("Operation log · {}  ⌘J", self.logs.len()),
+                        )
+                        .clicked()
+                    {
+                        self.operation_log_open = !self.operation_log_open;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.draft_drawer_open,
+                            format!("Draft · {}  ⌘D", self.pending.len()),
+                        )
+                        .clicked()
+                    {
+                        self.draft_drawer_open = !self.draft_drawer_open;
+                    }
+                });
+                if self.operation_log_open {
                     ui.horizontal(|ui| {
                         if icons::button(ui, icons::Icon::Copy, "Copy log", !self.logs.is_empty())
                             .clicked()
@@ -3074,14 +3341,88 @@ impl Workspace {
                         ui.small(format!("{} entries", self.logs.len()));
                     });
                     egui::ScrollArea::vertical()
-                        .id_salt("operation-log")
-                        .max_height(100.0)
+                        .id_salt("operation-log-drawer")
+                        .max_height(130.0)
                         .show(ui, |ui| {
                             for line in self.logs.iter().rev() {
                                 ui.add(egui::Label::new(line).selectable(true));
                             }
                         });
-                });
+                }
+                if self.draft_drawer_open {
+                    egui::ScrollArea::vertical()
+                        .id_salt("draft-diff-drawer")
+                        .max_height(190.0)
+                        .show(ui, |ui| {
+                            if self.pending.is_empty() {
+                                ui.label("No staged changes.");
+                            } else {
+                                for change in &self.pending {
+                                    match change {
+                                        Change::Add(entry) => {
+                                            ui.colored_label(palette.accent, "ADD");
+                                            ui.label(egui::RichText::new(&entry.dn).monospace());
+                                        }
+                                        Change::Delete(dn) => {
+                                            ui.colored_label(palette.error, "DELETE");
+                                            ui.label(egui::RichText::new(dn).monospace());
+                                        }
+                                        Change::Modify { dn, changes } => {
+                                            ui.colored_label(palette.warning, "MODIFY");
+                                            ui.label(egui::RichText::new(dn).monospace());
+                                            for change in changes {
+                                                let (label, name, values) = match change {
+                                                    AttributeChange::Add(name, values) => {
+                                                        ("+", name, values)
+                                                    }
+                                                    AttributeChange::Replace(name, values) => {
+                                                        ("~", name, values)
+                                                    }
+                                                    AttributeChange::Delete(name, values) => {
+                                                        ("−", name, values)
+                                                    }
+                                                };
+                                                ui.label(format!("{label} {name}"));
+                                                if let Some(before) = self
+                                                    .expected
+                                                    .as_ref()
+                                                    .filter(|entry| entry.dn == *dn)
+                                                    .and_then(|entry| {
+                                                        entry.attrs.iter().find(|(attribute, _)| {
+                                                            attribute.eq_ignore_ascii_case(name)
+                                                        })
+                                                    })
+                                                {
+                                                    for value in before.1 {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "− {}",
+                                                                attribute_display(name, value)
+                                                            ))
+                                                            .monospace(),
+                                                        );
+                                                    }
+                                                }
+                                                for value in values {
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "+ {}",
+                                                            attribute_display(name, value)
+                                                        ))
+                                                        .monospace(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ui.separator();
+                                }
+                                if ui.button("Preview and confirm…").clicked() {
+                                    self.preview = true;
+                                }
+                            }
+                        });
+                }
             });
         egui::Panel::left("profiles")
             .default_size(300.0_f32.min(ctx.content_rect().width() * 0.38))
@@ -3178,6 +3519,74 @@ impl Workspace {
                 }
             });
         self.preview_window(&ctx);
+        self.command_palette_window(&ctx);
+        if self.connection_popover_open {
+            let mut open = self.connection_popover_open;
+            let mut connection_action = 0;
+            egui::Window::new("Connection")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(380.0)
+                .show(&ctx, |ui| {
+                    ui.strong(&self.profile.name);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&self.profile.endpoint).monospace())
+                            .wrap(),
+                    );
+                    let identity = if self.profile.bind_dn.is_empty() {
+                        "Anonymous"
+                    } else {
+                        &self.profile.bind_dn
+                    };
+                    ui.label(format!("Identity: {identity}"));
+                    ui.label(
+                        if self.connected && self.profile.tls_skip_hostname_verification {
+                            "TLS chain verified · hostname matching skipped"
+                        } else if self.connected {
+                            "TLS verified"
+                        } else {
+                            "Disconnected"
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Profile settings").clicked() {
+                            connection_action = 1;
+                        }
+                        if self.connected && ui.button("Certificate details").clicked() {
+                            connection_action = 2;
+                        }
+                        if self.connected && ui.button("Disconnect").clicked() {
+                            connection_action = 3;
+                        }
+                    });
+                    if !self.connected && ui.button("Show connection form").clicked() {
+                        connection_action = 1;
+                    }
+                });
+            match connection_action {
+                1 => {
+                    self.connection_details_open = true;
+                    self.connection_screen_visible = true;
+                    open = false;
+                }
+                2 => {
+                    self.tls_panel_open = true;
+                    open = false;
+                }
+                3 => {
+                    self.disconnect();
+                    open = false;
+                }
+                _ => {}
+            }
+            self.connection_popover_open = open;
+        }
+        if self.schema_modal_open {
+            let mut open = self.schema_modal_open;
+            schema_modal::show(&ctx, &mut open, |ui| self.schema_view(ui));
+            self.schema_modal_open = open;
+        }
         self.tls_panel(&ctx);
         if let Some(viewer) = &mut self.certificate_viewer
             && !viewer.show(&ctx, self.selected.as_ref())
