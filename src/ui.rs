@@ -1,19 +1,20 @@
 mod about;
 mod certificate_view;
 mod command_palette;
+mod entry_view;
 #[cfg(debug_assertions)]
 pub mod evidence;
 mod icons;
 mod output;
 mod schema_modal;
+mod sidebar_view;
 mod theme;
+#[cfg(test)]
+use crate::model::{equality_filter, valid_attribute};
 use crate::{
     directory::{Request, Response, Worker},
     ldif::{self, AttributeChange, Change},
-    model::{
-        CREDENTIAL_ATTRIBUTES, Entry, Profile, credential_attribute, equality_filter,
-        protected_attribute, smart_filter, valid_attribute,
-    },
+    model::{CREDENTIAL_ATTRIBUTES, Entry, Profile, credential_attribute, smart_filter},
     page_cache::{Key, PageCache},
     paging::{Cursor, Mode, Query},
 };
@@ -167,6 +168,7 @@ pub struct Workspace {
     page_size: u16,
     sort: String,
     ordering_rule: String,
+    #[cfg(test)]
     seek_position: u32,
     selected: Option<Entry>,
     pending_read: Option<String>,
@@ -188,12 +190,18 @@ pub struct Workspace {
     query_details: bool,
     quick_search: String,
     last_quick_filter: String,
+    #[cfg(test)]
     builder_attr: String,
+    #[cfg(test)]
     builder_value: String,
     tab: usize,
     attribute: String,
     value: String,
+    /// Kept for LDIF draft helpers and profile reset paths.
+    #[allow(dead_code)]
     binary: bool,
+    /// Kept for LDIF draft helpers and profile reset paths.
+    #[allow(dead_code)]
     remove_attribute: bool,
     pending: Vec<Change>,
     expected: Option<Entry>,
@@ -209,6 +217,10 @@ pub struct Workspace {
     smoke: Option<crate::smoke::SmokeCapture>,
     connection_screen_visible: bool,
     reset_connection_scroll: bool,
+    /// Prototype 1 Rex-style sidebar chrome (Browse|Search, pills, filter).
+    sidebar: sidebar_view::State,
+    /// Prototype 1 clean Entry inspector chrome (Table|LDIF, inline edit).
+    entry_inspector: entry_view::State,
     #[cfg(test)]
     rendered_rows: (usize, usize),
 }
@@ -263,7 +275,9 @@ impl Workspace {
                     ))
                     .clicked()
                 {
-                    self.tab = 1;
+                    self.sidebar.collapsed = false;
+                    self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
+                    self.tab = 0;
                     self.quick_search = query.trim_start_matches('/').trim().to_owned();
                     self.filter = self.quick_search.clone();
                     self.query_details = true;
@@ -324,15 +338,20 @@ impl Workspace {
         if let Some(action) = chosen {
             self.palette_open = false;
             match action {
-                Some(command_palette::Command::Browse) => self.tab = 0,
+                Some(command_palette::Command::Browse) => {
+                    self.sidebar.collapsed = false;
+                    self.sidebar.set_mode(sidebar_view::SidebarMode::Browse);
+                    self.tab = 0;
+                }
                 Some(command_palette::Command::Search) => {
-                    self.tab = 1;
-                    self.query_details = true;
+                    self.sidebar.collapsed = false;
+                    self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
+                    self.tab = 0;
                 }
                 Some(command_palette::Command::Schema) => self.schema_modal_open = true,
                 Some(command_palette::Command::Ldif) => self.tab = 3,
                 Some(command_palette::Command::Connection) => {
-                    self.connection_details_open = !self.connection_details_open;
+                    self.connection_popover_open = true;
                 }
                 Some(command_palette::Command::Draft) => {
                     self.draft_drawer_open = !self.draft_drawer_open
@@ -347,6 +366,13 @@ impl Workspace {
                         egui::ThemePreference::Dark
                     };
                     ctx.set_theme(self.appearance);
+                    if let Some(path) = &self.path {
+                        let _ = crate::profiles::save_with_theme(
+                            path,
+                            &self.profiles,
+                            theme_name(self.appearance).as_deref(),
+                        );
+                    }
                 }
                 Some(command_palette::Command::About) => self.about_open = true,
                 None => {
@@ -540,6 +566,7 @@ impl Workspace {
             page_size: 100,
             sort: "cn".into(),
             ordering_rule: String::new(),
+            #[cfg(test)]
             seek_position: 1,
             selected: None,
             pending_read: None,
@@ -558,7 +585,9 @@ impl Workspace {
             query_details: false,
             quick_search: String::new(),
             last_quick_filter: String::new(),
+            #[cfg(test)]
             builder_attr: "cn".into(),
+            #[cfg(test)]
             builder_value: String::new(),
             tab: 0,
             attribute: String::new(),
@@ -579,6 +608,8 @@ impl Workspace {
             smoke: smoke.then(crate::smoke::SmokeCapture::new),
             connection_screen_visible: false,
             reset_connection_scroll: false,
+            sidebar: sidebar_view::State::default(),
+            entry_inspector: entry_view::State::default(),
             #[cfg(test)]
             rendered_rows: (0, 0),
         }
@@ -1342,7 +1373,6 @@ impl Workspace {
         self.connection_screen_visible = true;
     }
     fn profile_form(&mut self, ui: &mut egui::Ui) {
-        let compact = ui.ctx().content_rect().height() < 600.0;
         if self.connected {
             self.connected_status_bar(ui);
             if self.connection_details_open {
@@ -1505,206 +1535,151 @@ impl Workspace {
                 });
             }
         }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Directory").size(16.0).strong());
-        ui.vertical(|ui| {
-            ui.small("Rows per page (25-500)");
-            ui.add_enabled(
-                !self.busy,
-                egui::DragValue::new(&mut self.page_size).range(25..=500),
-            );
-        });
-        if !self.connected {
-            ui.small("Connect to discover naming contexts. Anonymous access needs no bind DN.");
-        } else if !compact {
-            ui.small("Expand a branch to fetch its children. Cached pages stay bounded.");
+    }
+    fn proto1_sidebar(&mut self, ui: &mut egui::Ui) {
+        let browse_rows = self.sidebar_browse_rows();
+        let search_entries: Vec<Entry> = self
+            .pages
+            .entries(&Key::Search)
+            .into_iter()
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let search_has_more = self
+            .pages
+            .get(&Key::Search)
+            .is_some_and(|q| q.next.is_some());
+        let search_warning = self.pages.get(&Key::Search).and_then(|q| q.warning.clone());
+        let filter_error = sidebar_view::validate_filter(&self.filter)
+            .err()
+            .unwrap_or_default();
+        let selected_dn = self
+            .pending_read
+            .as_deref()
+            .or_else(|| self.selected.as_ref().map(|e| e.dn.as_str()));
+        let mut painted_browse = 0usize;
+        let actions = {
+            let data = sidebar_view::Data {
+                busy: self.busy,
+                connected: self.connected,
+                selected_dn,
+                browse_rows: &browse_rows,
+                search_filter: &mut self.filter,
+                search_base: &mut self.base,
+                search_scope: &mut self.scope,
+                page_size: &mut self.page_size,
+                search_results: &search_entries,
+                search_has_more,
+                search_warning: search_warning.as_deref(),
+                filter_error: if filter_error.is_empty() {
+                    None
+                } else {
+                    Some(filter_error.as_str())
+                },
+                painted_browse: Some(&mut painted_browse),
+            };
+            sidebar_view::show(ui, &mut self.sidebar, data)
+        };
+        #[cfg(test)]
+        {
+            self.rendered_rows.1 += painted_browse;
         }
-        let rows = tree_rows(&self.roots, &self.pages);
-        let mut action = None;
-        let mut touched = vec![];
-        let tree_height = (ui.available_height() - 4.0).max(80.0);
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 24.0;
-            ui.spacing_mut().button_padding.y = 2.0;
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let mut scroll = egui::ScrollArea::both()
-                .id_salt("tree-scroll")
-                .max_height(tree_height)
-                .auto_shrink([false, false]);
-            if let Some(index) = self.tree_focus_requested {
-                scroll = scroll.vertical_scroll_offset(index as f32 * 26.0);
-            }
-            scroll.show_rows(ui, 24.0, rows.len(), |ui, visible| {
-                for index in visible {
-                    #[cfg(test)]
-                    {
-                        self.rendered_rows.1 += 1;
-                    }
-                    let row = &rows[index];
-                    if let Some((key, offset)) = &row.source {
-                        touched.push((key.clone(), *offset));
-                    }
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(24.0);
-                        ui.add_space(row.depth as f32 * 12.0);
-                        match &row.kind {
-                            TreeKind::Node(dn, count) => {
-                                let loaded = self.pages.contains(&Key::Children(dn.clone()));
-                                let toggle = ui.add_enabled(
-                                    !self.busy,
-                                    egui::Button::new("")
-                                        .min_size(egui::vec2(22.0, 24.0))
-                                        .frame(false),
-                                );
-                                toggle.widget_info(|| {
-                                    egui::WidgetInfo::labeled(
-                                        egui::Role::Button,
-                                        !self.busy,
-                                        format!(
-                                            "{} children of {dn}",
-                                            if loaded { "Collapse" } else { "Expand" }
-                                        ),
-                                    )
-                                });
-                                let mut icon = toggle.clone();
-                                icon.rect = toggle.rect.shrink(6.0);
-                                egui::collapsing_header::paint_default_icon(
-                                    ui,
-                                    if loaded { 1.0 } else { 0.0 },
-                                    &icon,
-                                );
-                                if toggle
-                                    .on_hover_text("Expand lazily or collapse cached children")
-                                    .clicked()
-                                {
-                                    action = Some(TreeAction::Toggle(dn.clone(), loaded));
-                                }
-                                let name = count
-                                    .map(|n| format!("{} · {n} children", rdn_label(dn)))
-                                    .unwrap_or_else(|| rdn_label(dn).to_string());
-                                let label = row.icon.text(&name);
-                                let response = ui
-                                    .push_id(("tree-node", dn), |ui| {
-                                        ui.add(
-                                            egui::Button::selectable(
-                                                self.pending_read.as_deref().or_else(|| {
-                                                    self.selected.as_ref().map(|e| e.dn.as_str())
-                                                }) == Some(dn.as_str()),
-                                                label,
-                                            )
-                                            .truncate(),
-                                        )
-                                    })
-                                    .inner
-                                    .on_hover_text(dn);
-                                {
-                                    let selected =
-                                        self.pending_read.as_deref().or_else(|| {
-                                            self.selected.as_ref().map(|e| e.dn.as_str())
-                                        }) == Some(dn.as_str());
-                                    let accessible = name.clone();
-                                    response.widget_info(move || {
-                                        egui::WidgetInfo::selected(
-                                            egui::Role::Button,
-                                            true,
-                                            selected,
-                                            &accessible,
-                                        )
-                                    });
-                                }
-                                if self
-                                    .pending_read
-                                    .as_deref()
-                                    .or_else(|| self.selected.as_ref().map(|e| e.dn.as_str()))
-                                    == Some(dn.as_str())
-                                {
-                                    let p = theme::colors(ui);
-                                    ui.painter().rect_filled(
-                                        egui::Rect::from_min_size(
-                                            response.rect.min,
-                                            egui::vec2(3.0, response.rect.height()),
-                                        ),
-                                        0.0,
-                                        p.accent,
-                                    );
-                                }
-                                if response.has_focus() {
-                                    ui.painter().rect_stroke(
-                                        response.rect.expand(2.0),
-                                        2.0,
-                                        egui::Stroke::new(1.0, theme::colors(ui).accent),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                if self.tree_focus_requested == Some(index) {
-                                    response.request_focus();
-                                    self.tree_focus_requested = None;
-                                }
-                                if response.clicked() {
-                                    action = Some(TreeAction::Read(dn.clone()));
-                                }
-                                if response.has_focus() && !self.busy {
-                                    let key = ui.input_mut(|i| {
-                                        [
-                                            egui::Key::ArrowUp,
-                                            egui::Key::ArrowDown,
-                                            egui::Key::ArrowLeft,
-                                            egui::Key::ArrowRight,
-                                        ]
-                                        .into_iter()
-                                        .find(|key| i.consume_key(egui::Modifiers::NONE, *key))
-                                    });
-                                    match key {
-                                        Some(egui::Key::ArrowRight) if !loaded => {
-                                            action = Some(TreeAction::Toggle(dn.clone(), false))
-                                        }
-                                        Some(egui::Key::ArrowLeft) if loaded => {
-                                            action = Some(TreeAction::Toggle(dn.clone(), true))
-                                        }
-                                        Some(key) => {
-                                            self.tree_focus_requested =
-                                                tree_neighbor(&rows, index, key);
-                                            ui.ctx().request_repaint();
-                                        }
-                                        None => {}
-                                    }
-                                }
-                            }
-                            TreeKind::More(parent) => {
-                                if ui
-                                    .add_enabled(
-                                        !self.busy,
-                                        egui::Button::new("Load more children…"),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(TreeAction::More(parent.clone()));
-                                }
-                            }
-                            TreeKind::Notice(message) => {
-                                ui.add(egui::Label::new(message).truncate())
-                                    .on_hover_text(message);
-                            }
-                        }
+        let _ = painted_browse;
+        for action in actions {
+            self.apply_sidebar_action(action);
+        }
+    }
+    fn sidebar_browse_rows(&self) -> Vec<sidebar_view::Row> {
+        let mut rows = Vec::new();
+        for row in tree_rows(&self.roots, &self.pages) {
+            match row.kind {
+                TreeKind::Node(dn, count) => {
+                    let expanded = self.pages.contains(&Key::Children(dn.clone()));
+                    rows.push(sidebar_view::Row {
+                        id: dn.clone(),
+                        label: rdn_label(&dn).to_string(),
+                        depth: row.depth,
+                        icon: row.icon,
+                        expandable: true,
+                        expanded,
+                        child_hint: count,
                     });
                 }
-            });
-        });
-        for (key, offset) in touched {
-            self.pages.touch(&key, offset);
-        }
-        match action {
-            Some(TreeAction::Toggle(dn, true)) => {
-                if let Some(cursor) = self.pages.remove(&Key::Children(dn)) {
-                    self.release.push(cursor);
+                TreeKind::More(parent) => {
+                    rows.push(sidebar_view::Row {
+                        id: format!("more:{parent}"),
+                        label: "Load more children…".into(),
+                        depth: row.depth,
+                        icon: icons::Icon::Other,
+                        expandable: false,
+                        expanded: false,
+                        child_hint: None,
+                    });
+                }
+                TreeKind::Notice(message) => {
+                    rows.push(sidebar_view::Row {
+                        id: format!("notice:{}:{message}", row.depth),
+                        label: message,
+                        depth: row.depth,
+                        icon: icons::Icon::Info,
+                        expandable: false,
+                        expanded: false,
+                        child_hint: None,
+                    });
                 }
             }
-            Some(TreeAction::Toggle(dn, false)) => self.load_children(dn),
-            Some(TreeAction::Read(dn)) => self.send(Request::Read(dn)),
-            Some(TreeAction::More(dn)) => self.more(Key::Children(dn), None),
-            None => {}
+        }
+        rows
+    }
+    fn apply_sidebar_action(&mut self, action: sidebar_view::Action) {
+        match action {
+            sidebar_view::Action::ToggleCollapse => {}
+            sidebar_view::Action::OpenCommands => {
+                self.palette_open = true;
+                self.palette_query.clear();
+                self.palette_selection = 0;
+            }
+            sidebar_view::Action::NewEntry => {
+                self.tab = 3;
+                self.note("Draft a new entry as LDIF add, then Preview".into());
+            }
+            sidebar_view::Action::ImportLdif => {
+                self.tab = 3;
+            }
+            sidebar_view::Action::ExportSubtree => {
+                self.tab = 3;
+                self.note("Use LDIF export for the selected entry or search results".into());
+            }
+            sidebar_view::Action::Select(id) => {
+                if let Some(parent) = id.strip_prefix("more:") {
+                    self.more(Key::Children(parent.to_string()), None);
+                } else if id.starts_with("notice:") {
+                    // informational row
+                } else {
+                    self.sidebar.remember(&id);
+                    self.entry_inspector.cancel_edit();
+                    self.send(Request::Read(id));
+                    self.tab = 0;
+                }
+            }
+            sidebar_view::Action::ToggleExpand(dn) => {
+                if self.pages.contains(&Key::Children(dn.clone())) {
+                    if let Some(cursor) = self.pages.remove(&Key::Children(dn)) {
+                        self.release.push(cursor);
+                    }
+                } else {
+                    self.load_children(dn);
+                }
+            }
+            sidebar_view::Action::RunSearch => {
+                if sidebar_view::validate_filter(&self.filter).is_err() {
+                    self.fail("Fix the LDAP filter before searching".into());
+                } else {
+                    self.tab = 0;
+                    self.run_search();
+                }
+            }
+            sidebar_view::Action::LoadMoreSearch => self.more(Key::Search, None),
+            sidebar_view::Action::FocusFilter => {}
         }
     }
     fn security_lock(&mut self, ui: &mut egui::Ui) {
@@ -1866,228 +1841,76 @@ impl Workspace {
         }
     }
     fn entry_view(&mut self, ui: &mut egui::Ui) {
-        if let Some(dn) = &self.pending_read {
-            ui.heading(rdn_label(dn));
-            output::show(ui, "Distinguished name", dn);
-            if self.busy {
-                ui.spinner();
-                ui.label("Loading entry attributes…");
-            } else {
-                ui.label("Entry details could not be loaded. Select the entry again to retry.");
-            }
-            return;
-        }
-        let Some(entry) = self.selected.clone() else {
-            ui.add_space(34.0);
-            ui.heading(if self.connected {
-                "Choose an entry"
-            } else {
-                "Your directory, clearly organized"
-            });
-            ui.add_space(8.0);
-            ui.label(if self.connected { "Expand a branch on the left, or search for an entry. Children are fetched only when you ask." } else { "Choose a saved server or enter a verified LDAPS endpoint. Leave the bind DN blank for anonymous access." });
-            ui.add_space(12.0);
-            if self.connected && theme::primary(ui, "Search directory", true).clicked() {
-                self.tab = 1;
-            }
-            ui.small("Directory writes always require a separate review and explicit Apply.");
-            return;
+        let actions = {
+            let data = entry_view::Data {
+                busy: self.busy,
+                connected: self.connected,
+                anonymous: self.profile.bind_dn.is_empty(),
+                entry: self.selected.as_ref(),
+                pending_read: self.pending_read.as_deref(),
+                include_credentials: self.include_credentials,
+            };
+            entry_view::show(ui, &mut self.entry_inspector, data)
         };
-        ui.heading(format!(
-            "{} · {}",
-            if entry.dn.to_ascii_lowercase().starts_with("ou=") {
-                "OU"
-            } else {
-                "Entry"
-            },
-            rdn_label(&entry.dn)
-        ));
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 80.0).max(80.0);
-            ui.add_sized(
-                [width, 26.0],
-                egui::Label::new(egui::RichText::new(&entry.dn).monospace()).truncate(),
-            )
-            .on_hover_text(&entry.dn);
-            if icons::compact(ui, icons::Icon::Copy, "Copy DN").clicked() {
-                ui.ctx().copy_text(entry.dn.clone());
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.small(format!(
-                "{} attributes · credential values stay hidden",
-                entry.attrs.len()
-            ));
-            let certificates = crate::certificates::user_certificate_count(&entry);
-            if certificates > 0 {
-                ui.strong(format!("Certs: {certificates}")).on_hover_text("Number of userCertificate values, including attribute options. Decoding does not verify trust.");
-            }
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    egui::Button::new("Reload entry / discard draft"),
-                )
-                .clicked()
-            {
-                self.pending.clear();
-                self.expected = None;
-                self.preview = false;
-                self.send(Request::Read(entry.dn.clone()));
-            }
-        });
-        if !entry.attrs.keys().any(|name| !credential_attribute(name)) {
-            ui.label(if self.profile.bind_dn.is_empty() {"No readable attributes for this entry. Anonymous access only exposes public attributes; log on or pick another entry."} else {"No readable attributes for this entry. Your current directory identity has no readable attributes; log on with another identity or pick another entry."});
+        let ctx = ui.ctx().clone();
+        for action in actions {
+            self.apply_entry_action(&ctx, action);
         }
-        if !entry
-            .attrs
-            .keys()
-            .any(|name| crate::certificates::kind(name).is_some())
-        {
-            ui.small("No certificates on this entry");
-        }
-        ui.add_space(6.0);
-        let name_width = (ui.available_width() * 0.27).clamp(100.0, 260.0);
-        let value_width = (ui.available_width() - name_width - 36.0).max(100.0);
-        let remaining = ui.available_height();
-        let upper = split_height(self.attributes_height, remaining);
-        egui::ScrollArea::vertical()
-            .id_salt("entry-attributes")
-            .auto_shrink([false, false])
-            .max_height(upper)
-            .show(ui, |ui| {
-                egui::Grid::new("attributes")
-                    .striped(true)
-                    .num_columns(2)
-                    .spacing([16.0, 8.0])
-                    .show(ui, |ui| {
-                        for (name, values) in &entry.attrs {
-                            ui.vertical(|ui| {
-                                ui.set_width(name_width);
-                                ui.label(egui::RichText::new(name).monospace().color(theme::colors(ui).muted));
-                                ui.small(format!("{} {}", values.len(), if values.len() == 1 {"value"} else {"values"}));
-                            });
-                            ui.vertical(|ui| {
-                                ui.set_width(value_width);
-                                for (index, value) in values.iter().enumerate() {
-                                    if !credential_attribute(name) && crate::certificates::kind(name).is_some() {
-                                        ui.push_id((name,index), |ui| {
-                                            ui.horizontal_wrapped(|ui| {
-                                                ui.label(format!("Value {} of {} · {} bytes",index+1,values.len(),value.len()));
-                                                if icons::button(ui, icons::Icon::Certificate, "View certificate", true).clicked() {self.certificate_viewer=certificate_view::Viewer::new(&entry,name,index);}
-                                            });
-                                            ui.collapsing("Raw value · base64", |ui| {
-                                                if value.len() <= crate::certificates::MAX_VALUE { output::show(ui,"DER / container · base64",&STANDARD.encode(value)); }
-                                                else {ui.label("Value too large for preview; use LDIF export.");}
-                                            });
-                                        });
-                                    } else if credential_attribute(name) {
-                                        ui.label("[credential value hidden]");
-                                    } else {
-                                        let text = display(value);
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.add(egui::Label::new(&text).wrap());
-                                            if icons::compact(
-                                                ui,
-                                                icons::Icon::Copy,
-                                                &format!("Copy {name} value"),
-                                            )
-                                            .clicked()
-                                            {
-                                                ui.ctx().copy_text(text.clone());
-                                            }
-                                        });
-                                    }
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-            });
-        attributes_splitter(ui, &mut self.attributes_height, remaining);
-        egui::ScrollArea::vertical()
-            .id_salt("entry-draft")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Draft attribute change")
-                        .size(16.0)
-                        .strong(),
-                );
-                ui.small("This entry only. Preview first; nothing is written until you Apply.");
-                field(ui, "Attribute name", &mut self.attribute);
-                ui.label("Values (one per line)");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.value)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.binary, "Values are base64");
-                    ui.checkbox(&mut self.remove_attribute, "Delete entire attribute");
-                });
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            egui::RichText::new("Preview change")
-                                .color(theme::colors(ui).on_accent),
-                        )
-                        .fill(theme::colors(ui).accent),
-                    )
-                    .clicked()
-                {
-                    if !valid_attribute(&self.attribute) || protected_attribute(&self.attribute) {
-                        self.fail("Choose an editable attribute description".into());
-                    } else {
-                        let values = if self.binary {
-                            self.value
-                                .lines()
-                                .map(|v| STANDARD.decode(v).map_err(|_| "Invalid base64 value"))
-                                .collect::<Result<Vec<_>, _>>()
-                        } else {
-                            Ok(self.value.lines().map(|s| s.as_bytes().to_vec()).collect())
-                        };
-                        match values {
-                            Err(e) => self.fail(e.into()),
-                            Ok(values) => {
-                                let change = if self.remove_attribute {
-                                    AttributeChange::Delete(self.attribute.clone(), vec![])
-                                } else {
-                                    AttributeChange::Replace(self.attribute.clone(), values)
-                                };
-                                self.pending = vec![Change::Modify {
-                                    dn: entry.dn.clone(),
-                                    changes: vec![change],
-                                }];
-                                self.expected = Some(entry.clone());
-                                self.preview = true;
-                                self.destructive_confirmed = false;
-                            }
-                        }
-                    }
+    }
+    fn apply_entry_action(&mut self, ctx: &egui::Context, action: entry_view::Action) {
+        match action {
+            entry_view::Action::Reload => {
+                if let Some(entry) = self.selected.clone() {
+                    self.pending.clear();
+                    self.expected = None;
+                    self.preview = false;
+                    self.discard_draft_armed = false;
+                    self.entry_inspector.cancel_edit();
+                    self.send(Request::Read(entry.dn));
                 }
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            egui::RichText::new("Preview entry deletion")
-                                .color(theme::colors(ui).error),
-                        ),
-                    )
-                    .clicked()
-                {
+            }
+            entry_view::Action::CopyLdif(text) => {
+                ctx.copy_text(text);
+                self.note("Copied entry LDIF".into());
+            }
+            entry_view::Action::CopyText(text) => ctx.copy_text(text),
+            entry_view::Action::Stage(change) => {
+                let dn = change.dn().to_string();
+                self.pending = vec![change];
+                self.expected = self.selected.clone().filter(|e| e.dn == dn);
+                self.preview = false;
+                self.draft_drawer_open = true;
+                self.destructive_confirmed = false;
+            }
+            entry_view::Action::DeleteEntry => {
+                if let Some(entry) = self.selected.clone() {
                     self.pending = vec![Change::Delete(entry.dn.clone())];
-                    self.expected = Some(entry.clone());
-                    self.preview = true;
+                    self.expected = Some(entry);
+                    self.preview = false;
+                    self.draft_drawer_open = true;
                     self.destructive_confirmed = false;
                 }
-            });
+            }
+            entry_view::Action::OpenCertificate { attribute, index } => {
+                if let Some(entry) = &self.selected {
+                    self.certificate_viewer =
+                        certificate_view::Viewer::new(entry, &attribute, index);
+                }
+            }
+            entry_view::Action::SelectDn(dn) => {
+                self.sidebar.remember(&dn);
+                self.entry_inspector.cancel_edit();
+                self.send(Request::Read(dn));
+            }
+            entry_view::Action::Fail(message) => self.fail(message),
+        }
     }
     fn filter_is_unmodified_or_generated(&self) -> bool {
         self.filter.trim().is_empty()
             || self.filter == "(objectClass=*)"
             || (!self.last_quick_filter.is_empty() && self.filter == self.last_quick_filter)
     }
+    #[cfg(test)]
     fn sync_quick_search_filter(&mut self) {
         if self.filter_is_unmodified_or_generated()
             && let Ok(filter) = smart_filter(&self.quick_search)
@@ -2096,6 +1919,7 @@ impl Workspace {
             self.filter = filter;
         }
     }
+    #[cfg(test)]
     fn apply_quick_search_filter(&mut self) -> bool {
         match smart_filter(&self.quick_search) {
             Ok(filter) => {
@@ -2159,6 +1983,7 @@ impl Workspace {
         };
         self.page_request(Key::Search, query, self.page_size, None, None, true);
     }
+    #[cfg(test)]
     fn search_controls(&mut self, ui: &mut egui::Ui, run: bool) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Quick search · plain text (uid/cn/mail) or (LDAP filter)");
@@ -2236,6 +2061,7 @@ impl Workspace {
             }
         });
     }
+    #[cfg(test)]
     fn search_view(&mut self, ui: &mut egui::Ui) {
         ui.heading("Search directory");
         let compact = ui.ctx().content_rect().height() < 600.0;
@@ -2711,14 +2537,11 @@ enum TreeKind {
 struct TreeRow {
     depth: usize,
     kind: TreeKind,
+    #[allow(dead_code)]
     source: Option<(Key, u32)>,
     icon: icons::Icon,
 }
-enum TreeAction {
-    Toggle(String, bool),
-    Read(String),
-    More(String),
-}
+#[cfg(test)]
 fn tree_neighbor(rows: &[TreeRow], index: usize, key: egui::Key) -> Option<usize> {
     match key {
         egui::Key::ArrowUp => (0..index)
@@ -2733,6 +2556,7 @@ fn tree_neighbor(rows: &[TreeRow], index: usize, key: egui::Key) -> Option<usize
         _ => None,
     }
 }
+#[cfg(test)]
 fn run_search_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
     let response = theme::primary(ui, &icons::Icon::Search.text("Run search"), enabled);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Run search"));
@@ -2879,6 +2703,7 @@ fn rdn_label(dn: &str) -> &str {
     }
     dn
 }
+#[cfg(test)]
 fn page_mode(mode: Mode) -> &'static str {
     match mode {
         Mode::Forward => "Forward pages · total unknown",
@@ -2995,35 +2820,46 @@ impl Workspace {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            self.tab = 1;
-            self.query_details = true;
-            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("query-filter")));
-        }
-        if !self.connected
-            && !self.busy
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
-        {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("connection-endpoint")));
-        }
-        for (tab, key) in [
-            egui::Key::Num1,
-            egui::Key::Num2,
-            egui::Key::Num3,
-            egui::Key::Num4,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
-                if tab == 2 {
-                    self.schema_modal_open = true;
-                } else {
-                    self.tab = tab;
-                }
+            self.sidebar.collapsed = false;
+            if self.sidebar.mode == sidebar_view::SidebarMode::Search {
+                self.sidebar.focus_search_filter = true;
+            } else {
+                self.sidebar.focus_filter = true;
             }
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Slash)) && !ctx.egui_wants_keyboard_input() {
+            self.sidebar.collapsed = false;
+            self.sidebar.focus_filter = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
+            self.sidebar.toggle_collapsed();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L)) {
+            self.connection_popover_open = true;
+            if !self.connected && !self.busy {
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("connection-endpoint")));
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
+            self.sidebar.collapsed = false;
+            self.sidebar.set_mode(sidebar_view::SidebarMode::Browse);
+            self.tab = 0;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2)) {
+            self.sidebar.collapsed = false;
+            self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
+            self.tab = 0;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)) {
+            self.schema_modal_open = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num4)) {
+            self.tab = 3;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
-            if self.tab == 1 && self.connected {
+            let search_here =
+                self.connected && self.sidebar.mode == sidebar_view::SidebarMode::Search;
+            if search_here {
                 self.run_search();
             } else if !self.connected {
                 self.connect();
@@ -3259,7 +3095,8 @@ impl Workspace {
                             for line in [
                                 "Cmd/Ctrl+L · connection endpoint",
                                 "Cmd/Ctrl+F · search filter",
-                                "Cmd/Ctrl+1–4 · workspace tabs",
+                                "Cmd/Ctrl+1 · Browse · Cmd/Ctrl+2 · Search",
+                                "Cmd/Ctrl+3 · Schema · Cmd/Ctrl+4 · LDIF",
                                 "Cmd/Ctrl+Enter · connect / run search",
                                 "Esc · cancel search / close review",
                                 "Tab / Shift+Tab · move focus",
@@ -3417,35 +3254,68 @@ impl Workspace {
                                     }
                                     ui.separator();
                                 }
-                                if ui.button("Preview and confirm…").clicked() {
-                                    self.preview = true;
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("Review and apply…").clicked() {
+                                        self.preview = true;
+                                        self.discard_draft_armed = false;
+                                    }
+                                    let discard = if self.discard_draft_armed {
+                                        if ui.button(format!("Confirm discard {} writes", self.pending.len())).clicked() {
+                                            Some(DiscardClick::Confirm)
+                                        } else if ui.button("Keep draft").clicked() {
+                                            Some(DiscardClick::Keep)
+                                        } else { None }
+                                    } else if ui.button("Discard draft").clicked() {
+                                        Some(DiscardClick::Discard)
+                                    } else { None };
+                                    if let Some(click) = discard {
+                                        let (armed, clear) = apply_discard_draft(self.discard_draft_armed, self.pending.len(), click);
+                                        self.discard_draft_armed = armed;
+                                        if clear {
+                                            self.pending.clear();
+                                            self.expected = None;
+                                            self.destructive_confirmed = false;
+                                        }
+                                    }
+                                    ui.small(format!("Target profile: {}", self.profile.name));
+                                });
+                                if self.pending.iter().any(|change| matches!(change, Change::Delete(_))) {
+                                    ui.colored_label(palette.error, "Contains deletes · the review dialog requires explicit confirmation.");
                                 }
                             }
                         });
                 }
             });
-        egui::Panel::left("profiles")
-            .default_size(300.0_f32.min(ctx.content_rect().width() * 0.38))
-            .max_size((ctx.content_rect().width() * 0.45).max(180.0))
-            .resizable(true)
+        let sidebar_width = if self.sidebar.collapsed {
+            52.0
+        } else {
+            300.0_f32.min(ctx.content_rect().width() * 0.38)
+        };
+        egui::Panel::left("directory-sidebar")
+            .default_size(sidebar_width)
+            .min_size(if self.sidebar.collapsed { 44.0 } else { 180.0 })
+            .max_size(if self.sidebar.collapsed {
+                64.0
+            } else {
+                (ctx.content_rect().width() * 0.45).max(180.0)
+            })
+            .resizable(!self.sidebar.collapsed)
             .frame(egui::Frame::new().fill(palette.surface).inner_margin(14))
-            .show(ui, |ui| self.profile_form(ui));
+            .show(ui, |ui| self.proto1_sidebar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.background).inner_margin(18))
             .show(ui, |ui| {
+                // Browse/Search live in the sidebar; the workspace holds Entry or LDIF.
                 ui.horizontal_wrapped(|ui| {
-                    for (index, (icon, name, tip)) in [
-                        (icons::Icon::Entry, "Entry", "Entry (Cmd/Ctrl+1)"),
-                        (icons::Icon::Search, "Search", "Search (Cmd/Ctrl+2)"),
-                        (icons::Icon::Schema, "Schema", "Schema (Cmd/Ctrl+3)"),
-                        (icons::Icon::Ldif, "LDIF", "LDIF (Cmd/Ctrl+4)"),
+                    for (tab, icon, name, tip) in [
+                        (0, icons::Icon::Entry, "Entry", "Entry (Cmd/Ctrl+1)"),
+                        (3, icons::Icon::Ldif, "LDIF", "LDIF (Cmd/Ctrl+4)"),
                     ]
                     .into_iter()
-                    .enumerate()
                     {
-                        let selected = self.tab == index;
+                        let selected = self.tab == tab;
                         let response = ui
-                            .selectable_value(&mut self.tab, index, icon.text(name))
+                            .selectable_value(&mut self.tab, tab, icon.text(name))
                             .on_hover_text(tip);
                         response.widget_info(move || {
                             egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name)
@@ -3455,131 +3325,26 @@ impl Workspace {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(8.0);
-                if !self.pending.is_empty() && !self.preview {
-                    let pending_count = self.pending.len();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{pending_count} pending write operations · {}",
-                                self.profile.name
-                            ))
-                            .color(palette.warning),
-                        );
-                        if ui.button("Review draft").clicked() {
-                            self.preview = true;
-                            self.discard_draft_armed = false;
-                        }
-                        let click = if self.discard_draft_armed {
-                            if ui
-                                .button(format!("Confirm discard {pending_count} writes"))
-                                .clicked()
-                            {
-                                Some(DiscardClick::Confirm)
-                            } else if ui.button("Keep draft").clicked() {
-                                Some(DiscardClick::Keep)
-                            } else {
-                                None
-                            }
-                        } else if ui.button("Discard draft").clicked() {
-                            Some(DiscardClick::Discard)
-                        } else {
-                            None
-                        };
-                        if let Some(click) = click {
-                            let (armed, clear) = apply_discard_draft(
-                                self.discard_draft_armed,
-                                self.pending.len(),
-                                click,
-                            );
-                            self.discard_draft_armed = armed;
-                            if clear {
-                                self.pending.clear();
-                                self.expected = None;
-                                self.destructive_confirmed = false;
-                            }
-                        }
-                    });
-                    ui.separator();
-                } else {
-                    self.discard_draft_armed = false;
-                }
-                if self.tab == 1 {
-                    self.search_view(ui);
-                } else if self.tab == 0 {
-                    self.entry_view(ui);
-                } else {
+                if self.tab == 3 {
                     egui::ScrollArea::vertical()
-                        .id_salt(("workspace-tab", self.tab))
+                        .id_salt("workspace-ldif")
                         .auto_shrink([false, false])
-                        .show(ui, |ui| match self.tab {
-                            0 => self.entry_view(ui),
-                            2 => self.schema_view(ui),
-                            _ => self.transfer_view(ui),
-                        });
+                        .show(ui, |ui| self.transfer_view(ui));
+                } else {
+                    self.entry_view(ui);
                 }
             });
         self.preview_window(&ctx);
         self.command_palette_window(&ctx);
         if self.connection_popover_open {
             let mut open = self.connection_popover_open;
-            let mut connection_action = 0;
             egui::Window::new("Connection")
                 .open(&mut open)
                 .collapsible(false)
-                .resizable(false)
-                .default_width(380.0)
-                .show(&ctx, |ui| {
-                    ui.strong(&self.profile.name);
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.profile.endpoint).monospace())
-                            .wrap(),
-                    );
-                    let identity = if self.profile.bind_dn.is_empty() {
-                        "Anonymous"
-                    } else {
-                        &self.profile.bind_dn
-                    };
-                    ui.label(format!("Identity: {identity}"));
-                    ui.label(
-                        if self.connected && self.profile.tls_skip_hostname_verification {
-                            "TLS chain verified · hostname matching skipped"
-                        } else if self.connected {
-                            "TLS verified"
-                        } else {
-                            "Disconnected"
-                        },
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button("Profile settings").clicked() {
-                            connection_action = 1;
-                        }
-                        if self.connected && ui.button("Certificate details").clicked() {
-                            connection_action = 2;
-                        }
-                        if self.connected && ui.button("Disconnect").clicked() {
-                            connection_action = 3;
-                        }
-                    });
-                    if !self.connected && ui.button("Show connection form").clicked() {
-                        connection_action = 1;
-                    }
-                });
-            match connection_action {
-                1 => {
-                    self.connection_details_open = true;
-                    self.connection_screen_visible = true;
-                    open = false;
-                }
-                2 => {
-                    self.tls_panel_open = true;
-                    open = false;
-                }
-                3 => {
-                    self.disconnect();
-                    open = false;
-                }
-                _ => {}
-            }
+                .resizable(true)
+                .default_width(440.0)
+                .default_height(560.0)
+                .show(&ctx, |ui| self.profile_form(ui));
             self.connection_popover_open = open;
         }
         if self.schema_modal_open {
@@ -3622,11 +3387,13 @@ impl eframe::App for Workspace {
 const DEFAULT_ATTRIBUTES_HEIGHT: f32 = 360.0;
 
 // Keep both panes usable on short viewports. Desired size survives entry changes.
+#[cfg(test)]
 fn split_height(desired: f32, available: f32) -> f32 {
     let min = 100.0_f32.min((available * 0.4).max(24.0));
     let max = (available - 120.0).max(min);
     desired.clamp(min, max)
 }
+#[cfg(test)]
 fn attributes_splitter(ui: &mut egui::Ui, desired: &mut f32, available: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 12.0),
@@ -4246,8 +4013,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w = workspace(dir.path().join("profiles.json"));
         let ctx = egui::Context::default();
-        key(&ctx, &mut w, egui::Key::F, egui::Modifiers::COMMAND);
-        assert_eq!(w.tab, 1);
+        // Proto-1: Cmd+2 opens Search in the sidebar; Entry stays the main pane.
+        key(&ctx, &mut w, egui::Key::Num2, egui::Modifiers::COMMAND);
+        assert_eq!(w.sidebar.mode, sidebar_view::SidebarMode::Search);
+        assert_eq!(w.tab, 0);
         key(&ctx, &mut w, egui::Key::Num4, egui::Modifiers::COMMAND);
         assert_eq!(w.tab, 3);
         w.pending.push(Change::Delete("cn=Test".into()));
@@ -4571,7 +4340,7 @@ mod tests {
             |ui| {
                 egui::Panel::left("tree-test")
                     .default_size(300.0)
-                    .show(ui, |ui| w.profile_form(ui));
+                    .show(ui, |ui| w.proto1_sidebar(ui));
                 egui::CentralPanel::default().show(ui, |ui| w.search_view(ui));
             },
         );
@@ -4735,8 +4504,8 @@ mod tests {
         assert!(painted.contains("Forget saved password"));
         assert!(painted.contains("Password (saved password will be used)"));
         assert!(painted.contains("Delete profile"));
-        // While connected with details collapsed, Save profile stays reachable and the
-        // Connection heading / full form stay out of the way of the Directory tree.
+        // While connected with settings collapsed, Save profile stays reachable; the
+        // directory sidebar is rendered independently from this connection popover.
         w.connected = true;
         w.connection_details_open = false;
         for _ in 0..2 {
@@ -4772,10 +4541,7 @@ mod tests {
             painted.contains("Connection settings"),
             "compact bar must offer a Connection settings expand toggle"
         );
-        assert!(
-            painted.contains("Directory"),
-            "Directory heading must remain visible while connected"
-        );
+        assert!(!painted.contains("Directory"));
         assert!(
             !painted.contains("Connection refused"),
             "full connection form heading path must stay collapsed while connected"
