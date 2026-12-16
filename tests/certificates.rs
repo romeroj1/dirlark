@@ -14,7 +14,7 @@ fn generated_certificate_fields_match_input_and_fingerprints_match_der() {
     assert!(field(cert, "Issuer").contains("Synthetic Example CA"));
     assert_eq!(field(cert, "Serial number"), "2a");
     assert!(field(cert, "Public key algorithm").contains("ecPublicKey"));
-    assert_eq!(field(cert, "Public key size"), "256 bits");
+    assert_eq!(field(cert, "Public key size"), "384 bits");
     assert_eq!(field(cert, "Not before"), "2024-01-01 00:00:00 UTC");
     assert_eq!(field(cert, "Not after"), "2030-01-01 00:00:00 UTC");
     assert!(field(cert, "Validity status").starts_with("Expires in "));

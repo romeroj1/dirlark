@@ -542,13 +542,17 @@ struct PillResponse {
 
 /// Full-width left-aligned row: fixed indent + caret slot, then icon + label.
 /// Avoids `Button` (which centers its galley when stretched to full width).
+///
+/// The caret lives in a small child `Ui` only. Icon+label are painted so no
+/// overlapping `Sense::hover` widget covers the row and swallows `clicked()`.
 fn pill_row(ui: &mut egui::Ui, row: &Row, opts: PillOpts) -> PillResponse {
     let p = theme::colors(ui);
     let width = ui.available_width().max(40.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(width, ROW_HEIGHT), egui::Sense::click());
 
-    let hovered = response.hovered();
+    // Visual hover for the whole pill, including the caret slot on top.
+    let hovered = ui.rect_contains_pointer(rect);
     let fill = if opts.selected {
         p.selection
     } else if hovered {
@@ -581,23 +585,25 @@ fn pill_row(ui: &mut egui::Ui, row: &Row, opts: PillOpts) -> PillResponse {
     let label = row.icon.text(&text);
 
     let mut caret_clicked = false;
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center))
-            .sense(egui::Sense::hover()),
-    );
-    child.set_min_size(rect.size());
-    child.add_space(4.0);
+    let mut cursor_x = rect.left() + 4.0;
     if opts.show_tree {
-        child.add_space(row.depth as f32 * DEPTH_STEP);
+        cursor_x += row.depth as f32 * DEPTH_STEP;
         if row.expandable {
             let caret = if row.expanded {
                 icons::Icon::CaretDown
             } else {
                 icons::Icon::CaretRight
             };
-            let caret_response = child.add_enabled(
+            let caret_rect = egui::Rect::from_min_size(
+                egui::pos2(cursor_x, rect.top()),
+                egui::vec2(CARET_SLOT, ROW_HEIGHT),
+            );
+            let mut caret_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(caret_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let caret_response = caret_ui.add_enabled(
                 !opts.busy,
                 egui::Button::new(caret.glyph().to_string())
                     .frame(false)
@@ -606,11 +612,16 @@ fn pill_row(ui: &mut egui::Ui, row: &Row, opts: PillOpts) -> PillResponse {
             if caret_response.clicked() {
                 caret_clicked = true;
             }
+            cursor_x += CARET_SLOT;
         } else {
-            child.add_space(CARET_SLOT);
+            cursor_x += CARET_SLOT;
         }
     }
-    child.label(egui::RichText::new(label).color(p.text));
+
+    let font_id = egui::TextStyle::Body.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(label, font_id, p.text);
+    let text_pos = egui::pos2(cursor_x, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, p.text);
 
     PillResponse {
         row: response.on_hover_text(&row.id),
@@ -940,5 +951,165 @@ mod tests {
         assert_eq!(parent_index(&rows, 2), Some(1));
         assert_eq!(parent_index(&rows, 1), Some(0));
         assert_eq!(parent_index(&rows, 0), None);
+    }
+
+    fn find_text_pos(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => {
+                    Some(t.pos + egui::vec2(4.0, 4.0))
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|s| walk(&s.shape, needle))
+    }
+
+    fn find_exact_text_pos(
+        shapes: &[egui::epaint::ClippedShape],
+        exact: &str,
+    ) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::epaint::Shape, exact: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == exact => {
+                    Some(t.pos + egui::vec2(4.0, 4.0))
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| walk(s, exact)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|s| walk(&s.shape, exact))
+    }
+
+    fn screen_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(420.0, 720.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn paint_sidebar(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        state: &mut State,
+        browse_rows: &[Row],
+    ) -> (Vec<Action>, egui::FullOutput) {
+        let mut search_filter = String::new();
+        let mut search_base = String::new();
+        let mut search_scope = 2usize;
+        let mut page_size = 50u16;
+        let mut actions = Vec::new();
+        let out = ctx.run_ui(screen_input(events), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                actions = show(
+                    ui,
+                    state,
+                    Data {
+                        busy: false,
+                        connected: true,
+                        selected_dn: None,
+                        browse_rows,
+                        search_filter: &mut search_filter,
+                        search_base: &mut search_base,
+                        search_scope: &mut search_scope,
+                        page_size: &mut page_size,
+                        search_results: &[],
+                        search_has_more: false,
+                        search_warning: None,
+                        filter_error: None,
+                        overlay_open: false,
+                        painted_browse: None,
+                    },
+                );
+            });
+        });
+        (actions, out)
+    }
+
+    fn click_events(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]
+    }
+
+    #[test]
+    fn pill_row_label_click_selects_and_caret_toggles_expand() {
+        let ctx = egui::Context::default();
+        icons::install_font(&ctx);
+        let mut warm = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |_| {});
+        });
+        warm.textures_delta.clear();
+
+        let browse_rows = [Row {
+            id: "ou=People,dc=example,dc=org".into(),
+            label: "ou=People".into(),
+            depth: 0,
+            icon: icons::Icon::Ou,
+            expandable: true,
+            expanded: false,
+            child_hint: Some(3),
+        }];
+        let mut state = State::default();
+
+        let mut label_pos = None;
+        let mut caret_pos = None;
+        for _ in 0..3 {
+            let (_actions, mut out) = paint_sidebar(&ctx, vec![], &mut state, &browse_rows);
+            label_pos = find_text_pos(&out.shapes, "ou=People").or(label_pos);
+            caret_pos =
+                find_exact_text_pos(&out.shapes, &icons::Icon::CaretRight.glyph().to_string())
+                    .or(caret_pos);
+            out.textures_delta.clear();
+        }
+        let label_pos = label_pos.expect("pill label/icon text rendered");
+        let caret_pos = caret_pos.expect("expand caret rendered");
+
+        let mut select_actions = Vec::new();
+        for pressed in [true, false] {
+            let (actions, mut out) = paint_sidebar(
+                &ctx,
+                click_events(label_pos, pressed),
+                &mut state,
+                &browse_rows,
+            );
+            select_actions = actions;
+            out.textures_delta.clear();
+        }
+        assert!(
+            select_actions
+                .iter()
+                .any(|a| a == &Action::Select("ou=People,dc=example,dc=org".into())),
+            "clicking the label/icon area must emit Select, got {select_actions:?}"
+        );
+
+        let mut expand_actions = Vec::new();
+        for pressed in [true, false] {
+            let (actions, mut out) = paint_sidebar(
+                &ctx,
+                click_events(caret_pos, pressed),
+                &mut state,
+                &browse_rows,
+            );
+            expand_actions = actions;
+            out.textures_delta.clear();
+        }
+        assert!(
+            expand_actions
+                .iter()
+                .any(|a| a == &Action::ToggleExpand("ou=People,dc=example,dc=org".into())),
+            "clicking the caret must emit ToggleExpand, got {expand_actions:?}"
+        );
     }
 }
