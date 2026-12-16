@@ -104,11 +104,34 @@ class Fake:
 
 
 class SignNotarize(unittest.TestCase):
-    def signer(self, fake, env=None):
+    def signer(self, fake, env=None, config_path=None):
         mod = load()
         lines = []
         env = {'DEVELOPER_ID_APPLICATION': IDENTITY, 'NOTARY_PROFILE': 'dirlark-notary'} if env is None else env
-        return mod, mod.Signer(env, run=fake, which=lambda tool: '/usr/bin/' + tool, out=lines.append), lines
+        config_path = config_path or ROOT / 'tests' / 'missing-signing-config.toml'
+        return mod, mod.Signer(env, run=fake, which=lambda tool: '/usr/bin/' + tool, out=lines.append, config_path=config_path), lines
+
+    def test_signing_toml_fallback_and_environment_override_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'signing.toml'
+            config.write_text('identity = "' + IDENTITY + '"\nnotary_profile = "config-profile"\nkeychain = "/example/keychain"\n')
+            mod, signer, _ = self.signer(Fake(), {}, config)
+            self.assertEqual(signer.signing_environment(), (IDENTITY, 'config-profile', '/example/keychain'))
+            env = {'DEVELOPER_ID_APPLICATION': 'Developer ID Application: Override (4WH9YXBKP7)',
+                   'NOTARY_PROFILE': 'env-profile', 'DIRLARK_SIGNING_KEYCHAIN': '/example/env-keychain'}
+            _, signer, _ = self.signer(Fake(), env, config)
+            self.assertEqual(signer.signing_environment(), (env['DEVELOPER_ID_APPLICATION'], 'env-profile', '/example/env-keychain'))
+
+    def test_missing_signing_config_and_required_fields_are_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mod, signer, _ = self.signer(Fake(), {}, Path(tmp) / 'missing.toml')
+            with self.assertRaisesRegex(mod.SigningError, 'signing config is missing'):
+                signer.signing_environment()
+            config = Path(tmp) / 'incomplete.toml'
+            config.write_text('identity = "' + IDENTITY + '"\n')
+            mod, signer, _ = self.signer(Fake(), {}, config)
+            with self.assertRaisesRegex(mod.SigningError, 'NOTARY_PROFILE'):
+                signer.signing_environment()
 
     def test_refuses_without_environment_and_runs_nothing(self):
         for env in ({}, {'DEVELOPER_ID_APPLICATION': IDENTITY}, {'NOTARY_PROFILE': 'p'}, {'DEVELOPER_ID_APPLICATION': ' ', 'NOTARY_PROFILE': 'p'}):
@@ -298,7 +321,7 @@ class SignNotarize(unittest.TestCase):
             archive = Path(tmp) / (NAME + '.zip')
             subprocess.run(['ditto', '-c', '-k', '--keepParent', str(root), str(archive)], check=True)
             lines = []
-            signer = mod.Signer({}, out=lines.append)
+            signer = mod.Signer({}, out=lines.append, config_path=ROOT / 'tests' / 'missing-signing-config.toml')
             self.assertIsNone(signer.process(archive, Path(tmp) / 'out', dry_run=True))
             self.assertIn('CI ad-hoc seal intact', '\n'.join(lines))
             with self.assertRaisesRegex(mod.SigningError, 'Refusing to run'):
