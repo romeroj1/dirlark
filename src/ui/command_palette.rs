@@ -5,9 +5,16 @@ use eframe::egui::KeyboardShortcut;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Browse,
+    NewEntry,
+    RenameEntry,
+    CopyEntry,
     Search,
     Schema,
     Ldif,
+    Batch,
+    Compare,
+    ImportProfiles,
+    ExportProfiles,
     Connection,
     Draft,
     OperationLog,
@@ -22,6 +29,21 @@ pub struct CommandEntry {
 }
 
 pub const COMMANDS: &[CommandEntry] = &[
+    CommandEntry {
+        command: Command::NewEntry,
+        label: "New Entry...",
+        shortcut: None,
+    },
+    CommandEntry {
+        command: Command::RenameEntry,
+        label: "Rename / Move Entry...",
+        shortcut: None,
+    },
+    CommandEntry {
+        command: Command::CopyEntry,
+        label: "Duplicate / Copy Entry...",
+        shortcut: None,
+    },
     CommandEntry {
         command: Command::Browse,
         label: "Browse entries",
@@ -40,6 +62,26 @@ pub const COMMANDS: &[CommandEntry] = &[
     CommandEntry {
         command: Command::Ldif,
         label: "Import / export LDIF",
+        shortcut: None,
+    },
+    CommandEntry {
+        command: Command::Batch,
+        label: "Batch modify / delete…",
+        shortcut: None,
+    },
+    CommandEntry {
+        command: Command::Compare,
+        label: "Compare entries…",
+        shortcut: None,
+    },
+    CommandEntry {
+        command: Command::ImportProfiles,
+        label: "Import profiles",
+        shortcut: None,
+    },
+    CommandEntry {
+        command: Command::ExportProfiles,
+        label: "Export profiles",
         shortcut: None,
     },
     CommandEntry {

@@ -112,6 +112,9 @@ pub fn save_with_theme(
             serde_json::to_vec_pretty(profiles)
         }
         .map_err(|_| "Cannot serialize profiles")?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("Profiles exceed size limit".into());
+        }
         f.write_all(&bytes)
             .and_then(|()| f.sync_all())
             .map_err(|_| "Cannot write profiles")?;
@@ -238,6 +241,125 @@ fn selftest_roundtrip(entry: &keyring::Entry) -> Result<(), String> {
         return Err("Native store did not confirm deletion".into());
     }
     Ok(())
+}
+
+/// Portable profile bundle for share/backup. Never contains passwords or keychain material.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileExportBundle {
+    pub format: String,
+    pub version: u32,
+    pub profiles: Vec<Profile>,
+}
+
+pub const PROFILE_EXPORT_FORMAT: &str = "dirlark.profiles";
+pub const PROFILE_EXPORT_VERSION: u32 = 1;
+pub const PROFILE_EXPORT_MAX_BYTES: usize = 1024 * 1024;
+
+/// Reject saved-search filters that name credential attributes (same policy as UI save).
+pub fn reject_sensitive_saved_searches(profile: &Profile) -> Result<(), String> {
+    for search in &profile.saved_searches {
+        if crate::audit_log::sensitive_filter(&search.filter) {
+            return Err(format!(
+                "Saved search '{}' uses a credential-bearing filter; remove it before import/export",
+                search.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Serialize profiles for export. Forces `password_saved=false` so imports never imply secrets.
+pub fn export_profiles_json(
+    profiles: &[Profile],
+    include_saved_items: bool,
+) -> Result<String, String> {
+    let mut exported = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        profile.validate()?;
+        reject_sensitive_saved_searches(profile)?;
+        let mut p = profile.clone();
+        p.password_saved = false;
+        if !include_saved_items {
+            p.saved_searches.clear();
+            p.bookmarks.clear();
+        }
+        exported.push(p);
+    }
+    let bundle = ProfileExportBundle {
+        format: PROFILE_EXPORT_FORMAT.into(),
+        version: PROFILE_EXPORT_VERSION,
+        profiles: exported,
+    };
+    let text =
+        serde_json::to_string_pretty(&bundle).map_err(|_| "Cannot serialize profile export")?;
+    if text.len() > PROFILE_EXPORT_MAX_BYTES {
+        return Err("Profile export exceeds size limit".into());
+    }
+    if text.to_ascii_lowercase().contains("password")
+        && text
+            .lines()
+            .any(|line| line.contains("\"password\"") && !line.contains("password_saved"))
+    {
+        return Err("Refusing to export: unexpected password field".into());
+    }
+    Ok(text)
+}
+
+/// Parse and validate an exported profile JSON bundle. Rejects non-`ldaps://` endpoints.
+pub fn import_profiles_json(text: &str) -> Result<Vec<Profile>, String> {
+    if text.len() > PROFILE_EXPORT_MAX_BYTES {
+        return Err("Profile import exceeds size limit".into());
+    }
+    let bundle: ProfileExportBundle = serde_json::from_str(text)
+        .map_err(|_| "Profile import JSON is invalid or uses an unsupported shape".to_string())?;
+    if bundle.format != PROFILE_EXPORT_FORMAT {
+        return Err(format!(
+            "Unsupported profile export format '{}'",
+            bundle.format
+        ));
+    }
+    if bundle.version == 0 || bundle.version > PROFILE_EXPORT_VERSION {
+        return Err(format!(
+            "Unsupported profile export version {}",
+            bundle.version
+        ));
+    }
+    if bundle.profiles.len() > 256 {
+        return Err("Profile import exceeds 256 profiles".into());
+    }
+    let mut out = Vec::with_capacity(bundle.profiles.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for mut profile in bundle.profiles {
+        profile.password_saved = false;
+        profile.validate()?;
+        reject_sensitive_saved_searches(&profile)?;
+        if !seen.insert(profile.id) {
+            // Collision: assign a fresh id so import does not clobber an existing row by accident.
+            profile.id = uuid::Uuid::new_v4();
+            seen.insert(profile.id);
+        }
+        if profile.saved_searches.len() > 100 {
+            return Err("Imported profile has too many saved searches".into());
+        }
+        if profile.bookmarks.len() > 500 {
+            return Err("Imported profile has too many bookmarks".into());
+        }
+        out.push(profile);
+    }
+    Ok(out)
+}
+
+/// Merge imported profiles into `existing` by id (replace) or append. Never copies secrets.
+pub fn merge_imported_profiles(existing: &mut Vec<Profile>, imported: Vec<Profile>) {
+    for mut incoming in imported {
+        incoming.password_saved = false;
+        if let Some(slot) = existing.iter_mut().find(|p| p.id == incoming.id) {
+            *slot = incoming;
+        } else {
+            existing.push(incoming);
+        }
+    }
 }
 
 pub fn delete_saved_password(profile: &Profile) -> Result<bool, String> {
@@ -379,6 +501,81 @@ mod tests {
         assert_eq!(error, "Cannot create temporary native-store entry");
     }
     #[test]
+    fn profile_export_import_round_trip_never_exports_secrets() {
+        let profile = Profile {
+            name: "Lab".into(),
+            endpoint: "ldaps://directory.example.org:636".into(),
+            bind_dn: "uid=alice,dc=example,dc=org".into(),
+            password_saved: true,
+            saved_searches: vec![crate::model::SavedSearch {
+                name: "people".into(),
+                base: "ou=people,dc=example,dc=org".into(),
+                filter: "(uid=*)".into(),
+                attrs: "cn,mail".into(),
+                scope: 2,
+                policy: Default::default(),
+            }],
+            bookmarks: vec!["ou=people,dc=example,dc=org".into()],
+            ..Profile::default()
+        };
+        let json = export_profiles_json(std::slice::from_ref(&profile), true).unwrap();
+        assert!(json.contains("dirlark.profiles"));
+        assert!(
+            json.contains("\"password_saved\": false") || json.contains("\"password_saved\":false")
+        );
+        assert!(!json.contains("synthetic"));
+        assert!(!json.to_ascii_lowercase().contains("\"password\":"));
+        let imported = import_profiles_json(&json).unwrap();
+        assert_eq!(imported.len(), 1);
+        assert!(!imported[0].password_saved);
+        assert_eq!(imported[0].saved_searches.len(), 1);
+        assert_eq!(imported[0].bookmarks.len(), 1);
+
+        let without_items = export_profiles_json(std::slice::from_ref(&profile), false).unwrap();
+        let stripped = import_profiles_json(&without_items).unwrap();
+        assert!(stripped[0].saved_searches.is_empty());
+        assert!(stripped[0].bookmarks.is_empty());
+    }
+
+    #[test]
+    fn profile_import_rejects_plain_ldap_and_oversize() {
+        let bad = r#"{
+          "format":"dirlark.profiles",
+          "version":1,
+          "profiles":[{"id":"00000000-0000-0000-0000-000000000001","name":"x","endpoint":"ldap://insecure.example:389","base_dn":"","bind_dn":"","ca_bundle":""}]
+        }"#;
+        assert!(
+            import_profiles_json(bad)
+                .unwrap_err()
+                .to_ascii_lowercase()
+                .contains("ldap")
+        );
+        let huge = "x".repeat(PROFILE_EXPORT_MAX_BYTES + 1);
+        assert!(import_profiles_json(&huge).is_err());
+    }
+
+    #[test]
+    fn merge_imported_profiles_replaces_by_id_without_secrets() {
+        let mut existing = vec![Profile {
+            name: "Old".into(),
+            password_saved: true,
+            ..Profile::default()
+        }];
+        let id = existing[0].id;
+        let incoming = vec![Profile {
+            id,
+            name: "New".into(),
+            endpoint: "ldaps://other.example.org:636".into(),
+            password_saved: true,
+            ..Profile::default()
+        }];
+        merge_imported_profiles(&mut existing, incoming);
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].name, "New");
+        assert!(!existing[0].password_saved);
+    }
+
+    #[test]
     fn mock_keyring_create_read_delete_and_missing_or_denied_errors() {
         credential_status().unwrap();
         let mut profile = Profile {
@@ -450,5 +647,76 @@ mod tests {
                 .unwrap_err()
                 .contains("not found in the OS keychain")
         );
+    }
+
+    #[test]
+    fn review_profile_import_export_cannot_roundtrip_credential_filters() {
+        let profile = Profile {
+            saved_searches: vec![crate::model::SavedSearch {
+                name: "query".into(),
+                base: "dc=example,dc=org".into(),
+                filter: "(userPassword=synthetic-profile-secret)".into(),
+                attrs: "cn".into(),
+                scope: 2,
+                policy: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let bundle = ProfileExportBundle {
+            format: PROFILE_EXPORT_FORMAT.into(),
+            version: PROFILE_EXPORT_VERSION,
+            profiles: vec![profile],
+        };
+        let text = serde_json::to_string(&bundle).unwrap();
+        assert!(
+            import_profiles_json(&text).is_err(),
+            "credential filter must be rejected on import"
+        );
+        let profile = Profile {
+            saved_searches: vec![crate::model::SavedSearch {
+                name: "query".into(),
+                base: "dc=example,dc=org".into(),
+                filter: "(userPassword=synthetic-profile-secret)".into(),
+                attrs: "cn".into(),
+                scope: 2,
+                policy: Default::default(),
+            }],
+            ..Default::default()
+        };
+        assert!(
+            export_profiles_json(&[profile], true).is_err(),
+            "credential filter must be rejected on export"
+        );
+    }
+
+    #[test]
+    fn review_import_validation_rejects_insecure_and_embedded_secret_fields() {
+        // Build userinfo URL at runtime so the committed source never contains a
+        // password-in-URL literal (fleet-password-url / gitleaks).
+        let with_userinfo = format!(
+            "ldaps://{}@directory.example.org:636",
+            ["user", "synthetic"].join(":")
+        );
+        for endpoint in [
+            "ldap://directory.example.org:389".to_string(),
+            "https://directory.example.org".to_string(),
+            with_userinfo,
+            "ldaps://directory.example.org:636/?secret".to_string(),
+        ] {
+            let profile = Profile {
+                endpoint,
+                ..Default::default()
+            };
+            let bundle = ProfileExportBundle {
+                format: PROFILE_EXPORT_FORMAT.into(),
+                version: PROFILE_EXPORT_VERSION,
+                profiles: vec![profile],
+            };
+            assert!(import_profiles_json(&serde_json::to_string(&bundle).unwrap()).is_err());
+        }
+        let valid = export_profiles_json(&[Profile::default()], false).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        json["profiles"][0]["password"] = "synthetic-only".into();
+        assert!(import_profiles_json(&json.to_string()).is_err());
     }
 }
