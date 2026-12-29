@@ -278,10 +278,30 @@ mod tests {
                     icon.name()
                 );
             }
+            // Glyphs the UI paints as text. Status dots use painter circles;
+            // chrome strings use ASCII instead of ↑/↓/→ which are absent here.
             for ch in ['›', 'Ω', '−', '…', '·'] {
                 assert!(
                     fonts.has_glyph(&egui::FontId::new(14.0, egui::FontFamily::Proportional), ch),
                     "missing UI punctuation {ch}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn connection_status_shapes_are_absent_from_proportional_font() {
+        let ctx = egui::Context::default();
+        install_font(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |_| {});
+        });
+        out.textures_delta.clear();
+        ctx.fonts_mut(|fonts| {
+            for ch in ['●', '○', '◌'] {
+                assert!(
+                    !fonts.has_glyph(&egui::FontId::new(14.0, egui::FontFamily::Proportional), ch),
+                    "status glyph {ch} unexpectedly present — tab bar must keep using painter dots"
                 );
             }
         });

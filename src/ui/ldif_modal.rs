@@ -6,19 +6,11 @@ pub fn show(ctx: &egui::Context, open: &mut bool, content: impl FnOnce(&mut egui
         return;
     }
     let response = egui::Modal::new(egui::Id::unique("ldif-modal")).show(ctx, |ui| {
-        ui.set_width(720.0);
-        ui.set_height(520.0);
-        ui.horizontal(|ui| {
-            ui.heading(super::icons::Icon::Ldif.text("LDIF"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button(super::icons::Icon::Close.text("Close"))
-                    .clicked()
-                {
-                    *open = false;
-                }
-            });
-        });
+        ui.set_width(super::theme::clamp_modal_width(ctx, 720.0));
+        ui.set_height(super::theme::clamp_modal_height(ctx, 520.0));
+        if super::theme::modal_header(ui, super::icons::Icon::Ldif.text("LDIF / DSML")) {
+            *open = false;
+        }
         ui.separator();
         egui::ScrollArea::vertical()
             .id_salt("ldif-modal-body")

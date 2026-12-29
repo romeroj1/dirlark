@@ -1,5 +1,5 @@
 //! Right-side draft review drawer for Prototype 1.
-use super::theme;
+use super::{icons, theme};
 use crate::ldif::{AttributeChange, Change};
 use crate::model::Entry;
 use eframe::egui;
@@ -10,6 +10,7 @@ pub enum Action {
     Discard,
     ConfirmDiscard,
     KeepDraft,
+    Close,
 }
 
 pub struct Data<'a> {
@@ -23,11 +24,32 @@ pub struct Data<'a> {
 pub fn show(ui: &mut egui::Ui, data: Data<'_>) -> Vec<Action> {
     let mut actions = Vec::new();
     let palette = theme::colors(ui);
-    ui.heading("Draft");
+
+    // Header with explicit Close (Cmd+D also toggles the drawer).
+    egui::Sides::new().show(
+        ui,
+        |ui| {
+            ui.heading("Draft");
+        },
+        |ui| {
+            if ui
+                .small_button(icons::Icon::Close.text("Close"))
+                .on_hover_text("Close draft drawer")
+                .clicked()
+            {
+                actions.push(Action::Close);
+            }
+        },
+    );
     ui.small(format!("Target profile: {}", data.profile_name));
     ui.separator();
+
+    // Reserve space for the pinned footer so the scroll body never clips actions.
+    let footer_reserve = 72.0;
+    let body_height = (ui.available_height() - footer_reserve).max(80.0);
     egui::ScrollArea::vertical()
         .id_salt("draft-drawer-scroll")
+        .max_height(body_height)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if data.pending.is_empty() {
@@ -44,6 +66,21 @@ pub fn show(ui: &mut egui::Ui, data: Data<'_>) -> Vec<Action> {
                         ui.colored_label(palette.error, "DELETE");
                         ui.label(egui::RichText::new(dn).monospace());
                     }
+                    Change::ModDn {
+                        dn,
+                        new_rdn,
+                        new_superior,
+                        delete_old_rdn,
+                        ..
+                    } => {
+                        ui.colored_label(palette.warning, "RENAME / MOVE");
+                        ui.label(format!("Before: {dn}"));
+                        if let Ok(target) = crate::dn::renamed(dn, new_rdn, new_superior.as_deref())
+                        {
+                            ui.label(format!("After: {target}"));
+                        }
+                        ui.label(format!("Delete old RDN: {delete_old_rdn}"));
+                    }
                     Change::Modify { dn, changes } => {
                         ui.colored_label(palette.warning, "MODIFY");
                         ui.label(egui::RichText::new(dn).monospace());
@@ -54,8 +91,9 @@ pub fn show(ui: &mut egui::Ui, data: Data<'_>) -> Vec<Action> {
                                 AttributeChange::Delete(name, values) => ("−", name, values),
                             };
                             ui.label(format!("{label} {name}"));
-                            if let Some(before) =
-                                data.expected
+                            if matches!(change, AttributeChange::Replace(..))
+                                && let Some(before) = data
+                                    .expected
                                     .filter(|entry| entry.dn == *dn)
                                     .and_then(|entry| {
                                         entry.attrs.iter().find(|(attribute, _)| {
@@ -79,7 +117,7 @@ pub fn show(ui: &mut egui::Ui, data: Data<'_>) -> Vec<Action> {
                             for value in values {
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "+ {}",
+                                        "{label} {}",
                                         (data.attribute_display)(name, value)
                                     ))
                                     .monospace()
@@ -94,6 +132,9 @@ pub fn show(ui: &mut egui::Ui, data: Data<'_>) -> Vec<Action> {
                 ui.separator();
             }
         });
+
+    // Pinned footer — always reachable below the scroll body.
+    ui.separator();
     ui.horizontal_wrapped(|ui| {
         if ui.button("Review and apply…").clicked() {
             actions.push(Action::ReviewApply);

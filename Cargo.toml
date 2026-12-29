@@ -10,7 +10,7 @@ description = "Native LDAP directory workbench"
 base64 = "0.22"
 directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11", "wayland"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
 keyring = { package = "keyring-core", version = "1.0.1" }
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

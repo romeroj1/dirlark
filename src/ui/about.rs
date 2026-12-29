@@ -13,8 +13,10 @@ pub fn show(ctx: &egui::Context) -> AboutResult {
     let mut close = false;
     let mut check_updates = false;
     let response = egui::Modal::new(egui::Id::unique("about-dirlark")).show(ctx, |ui| {
-        ui.set_width((ctx.content_rect().width() - 64.0).clamp(260.0, 640.0));
-        ui.heading("About DIRLARK");
+        ui.set_width(super::theme::clamp_modal_width(ctx, 640.0));
+        if super::theme::modal_header(ui, "About DIRLARK") {
+            close = true;
+        }
         ui.label("A native LDAP directory workbench");
         egui::ScrollArea::vertical()
             .id_salt("about-scroll")

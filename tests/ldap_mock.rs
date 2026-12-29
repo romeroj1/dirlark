@@ -80,6 +80,26 @@ fn entry(id: &[u8], dn: &str, attrs: &[(&str, &[&str])]) -> Vec<u8> {
         .collect::<Vec<_>>();
     message(id, tlv(0x64, [tlv(4, dn), tlv(0x30, attrs)].concat()))
 }
+fn raw_entry(id: &[u8], dn: &str, attrs: &[(&str, Vec<Vec<u8>>)]) -> Vec<u8> {
+    let attributes = attrs
+        .iter()
+        .flat_map(|(name, values)| {
+            tlv(
+                0x30,
+                [
+                    tlv(4, name),
+                    tlv(
+                        0x31,
+                        values.iter().flat_map(|v| tlv(4, v)).collect::<Vec<_>>(),
+                    ),
+                ]
+                .concat(),
+            )
+        })
+        .collect::<Vec<_>>();
+    message(id, tlv(0x64, [tlv(4, dn), tlv(0x30, attributes)].concat()))
+}
+
 // Force a real TLS writer to retain its final record once. A socket may do
 // exactly this under backpressure: write_all accepts plaintext, not delivery.
 struct BackpressuredSocket {
@@ -116,12 +136,20 @@ impl AsyncWrite for BackpressuredSocket {
 }
 
 type Bind = (Vec<u8>, Vec<u8>);
+/// Request control OID and criticality as observed on the wire.
+type RequestControlWire = (String, bool);
+/// (protocolOp tag, op body, request controls).
+type WriteOperation = (u8, Vec<u8>, Vec<RequestControlWire>);
+type BindControlList = Vec<RequestControlWire>;
 struct Mock {
     profile: Profile,
     _ca: tempfile::NamedTempFile,
     task: tokio::task::JoinHandle<()>,
     operations: Arc<Mutex<Vec<u8>>>,
+    searches: Arc<Mutex<Vec<(String, u32)>>>,
+    writes: Arc<Mutex<Vec<WriteOperation>>>,
     binds: Arc<Mutex<Vec<Bind>>>,
+    bind_controls: Arc<Mutex<Vec<BindControlList>>>,
     generated: Arc<AtomicUsize>,
     buffered_tails: Arc<AtomicUsize>,
 }
@@ -169,18 +197,29 @@ impl Mock {
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let operations = Arc::new(Mutex::new(vec![]));
         let seen = operations.clone();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let seen_writes = writes.clone();
         let binds = Arc::new(Mutex::new(vec![]));
         let seen_binds = binds.clone();
+        let bind_controls = Arc::new(Mutex::new(Vec::new()));
+        let seen_bind_controls = bind_controls.clone();
         let generated = Arc::new(AtomicUsize::new(0));
         let generated_task = generated.clone();
         let buffered_tails = Arc::new(AtomicUsize::new(0));
         let buffered_task = buffered_tails.clone();
+        let searches = Arc::new(Mutex::new(Vec::new()));
+        let recorded_searches = searches.clone();
+        let snapshot_reads = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 stream.set_nodelay(true).unwrap();
                 let acceptor = acceptor.clone();
+                let snapshot_reads = snapshot_reads.clone();
+                let recorded_searches = recorded_searches.clone();
                 let seen = seen.clone();
+                let seen_writes = seen_writes.clone();
                 let seen_binds = seen_binds.clone();
+                let seen_bind_controls = seen_bind_controls.clone();
                 let generated = generated_task.clone();
                 let buffered_tails = buffered_task.clone();
                 tokio::spawn(async move {
@@ -222,6 +261,14 @@ impl Mock {
                         let id = &f[0].1;
                         let (op, data) = &f[1];
                         seen.lock().unwrap().push(*op);
+                        let request_controls = parse_request_controls(&f);
+                        if matches!(*op, 0x66 | 0x68 | 0x6c | 0x4a) {
+                            seen_writes.lock().unwrap().push((
+                                *op,
+                                data.clone(),
+                                request_controls.clone(),
+                            ));
+                        }
                         if *op == 0x60 {
                             // Simple bind: version, name, [0] password.
                             let b = fields(data);
@@ -229,6 +276,7 @@ impl Mock {
                                 .lock()
                                 .unwrap()
                                 .push((b[1].1.clone(), b[2].1.clone()));
+                            seen_bind_controls.lock().unwrap().push(request_controls);
                         }
                         let mut oversized = false;
                         let mut fragmented = false;
@@ -240,6 +288,10 @@ impl Mock {
                             0x63 => {
                                 let parts = fields(data);
                                 let base = String::from_utf8_lossy(&parts[0].1);
+                                recorded_searches
+                                    .lock()
+                                    .unwrap()
+                                    .push((base.to_string(), uint(&parts[2].1)));
                                 if base == "dc=slow" {
                                     continue;
                                 }
@@ -353,11 +405,66 @@ impl Mock {
                                             ("subschemaSubentry", &["cn=schema"]),
                                         ],
                                     )
+                                } else if base == "dc=referral" {
+                                    entry(id, &base, &[("cn", &["Referral fixture"])])
                                 } else if base == "cn=schema" {
                                     entry(
                                         id,
                                         "cn=schema",
                                         &[("attributeTypes", &["( 2.5.4.3 NAME 'cn' )"])],
+                                    )
+                                } else if base == "cn=Snapshot,dc=example,dc=org" {
+                                    let flipped =
+                                        snapshot_reads.fetch_add(1, Ordering::AcqRel) % 2 == 1;
+                                    raw_entry(
+                                        id,
+                                        &base,
+                                        &[
+                                            (
+                                                if flipped {
+                                                    "objectClass"
+                                                } else {
+                                                    "OBJECTCLASS"
+                                                },
+                                                vec![b"person".to_vec()],
+                                            ),
+                                            (
+                                                if flipped { "cn" } else { "CN" },
+                                                vec![b"Snapshot".to_vec()],
+                                            ),
+                                            (
+                                                if flipped { "member" } else { "MEMBER" },
+                                                if flipped {
+                                                    vec![
+                                                        b"two".to_vec(),
+                                                        b"one".to_vec(),
+                                                        b"one".to_vec(),
+                                                    ]
+                                                } else {
+                                                    vec![
+                                                        b"one".to_vec(),
+                                                        b"one".to_vec(),
+                                                        b"two".to_vec(),
+                                                    ]
+                                                },
+                                            ),
+                                            (
+                                                if flipped {
+                                                    "jpegphoto;binary"
+                                                } else {
+                                                    "JPEGPhoto;BINARY"
+                                                },
+                                                vec![vec![255, 0]],
+                                            ),
+                                            (
+                                                if flipped {
+                                                    "JPEGPhoto;BINARY"
+                                                } else {
+                                                    "jpegphoto;binary"
+                                                },
+                                                vec![b"ascii".to_vec()],
+                                            ),
+                                        ],
                                     )
                                 } else if base == "cn=CredentialFixture,dc=example" {
                                     entry(
@@ -427,6 +534,7 @@ impl Mock {
                                 }
                             }
                             0x66 => result(id, 0x67, 0),
+                            0x6c => result(id, 0x6d, 0),
                             0x68 => result(id, 0x69, 0),
                             0x4a => result(
                                 id,
@@ -493,11 +601,35 @@ impl Mock {
             _ca: ca_file,
             task,
             operations,
+            searches,
+            writes,
             binds,
+            bind_controls,
             generated,
             buffered_tails,
         }
     }
+}
+
+fn parse_request_controls(message_fields: &[(u8, Vec<u8>)]) -> Vec<RequestControlWire> {
+    let Some((_, raw)) = message_fields.iter().find(|(tag, _)| *tag == 0xa0) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_, control) in fields(raw) {
+        let c = fields(&control);
+        if c.is_empty() {
+            continue;
+        }
+        let oid = String::from_utf8_lossy(&c[0].1).into_owned();
+        let crit = c
+            .iter()
+            .find(|(tag, _)| *tag == 1)
+            .map(|(_, v)| !v.is_empty() && v.iter().any(|b| *b != 0))
+            .unwrap_or(false);
+        out.push((oid, crit));
+    }
+    out
 }
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -760,19 +892,19 @@ fn mock_server_credential_attributes_are_excluded_from_export_by_default_and_inc
             .read("cn=CredentialFixture,dc=example")
             .await
             .unwrap();
-        assert!(entry.attrs.contains_key("userPassword"));
-        assert!(entry.attrs.contains_key("unicodePwd;binary"));
+        assert!(entry.attrs.contains_key("userpassword"));
+        assert!(entry.attrs.contains_key("unicodepwd;binary"));
         let safe_export = dirlark::ldif::export(std::slice::from_ref(&entry));
         assert!(safe_export.contains("cn: CredentialFixture"));
-        assert!(!safe_export.contains("userPassword"));
-        assert!(!safe_export.contains("unicodePwd"));
+        assert!(!safe_export.contains("userpassword"));
+        assert!(!safe_export.contains("unicodepwd"));
         assert!(!safe_export.contains("synthetic-test-only-hash"));
         assert!(!safe_export.contains("synthetic-unicode-pwd"));
         let explicit_export =
             dirlark::ldif::export_with_credentials(std::slice::from_ref(&entry), true);
         assert!(explicit_export.contains("WARNING"));
-        assert!(explicit_export.contains("userPassword: {SSHA}synthetic-test-only-hash"));
-        assert!(explicit_export.contains("unicodePwd;binary: synthetic-unicode-pwd"));
+        assert!(explicit_export.contains("userpassword: {SSHA}synthetic-test-only-hash"));
+        assert!(explicit_export.contains("unicodepwd;binary: synthetic-unicode-pwd"));
         client.disconnect().await;
     });
 }
@@ -870,6 +1002,7 @@ fn scale_query(base: &str) -> Query {
         attrs: vec!["cn".into()],
         sort: "cn".into(),
         ordering_rule: String::new(),
+        policy: Default::default(),
     }
 }
 #[test]
@@ -1102,5 +1235,708 @@ fn truncated_oversize_frame_is_transport_failure_not_a_fabricated_budget_error()
             "LDAP operation failed; verify TLS trust, hostname, connectivity and access rights"
         );
         assert_eq!(server.buffered_tails.load(Ordering::Relaxed), 0);
+    });
+}
+
+#[test]
+fn moddn_rename_move_encodes_flags_and_preserves_optimistic_checks() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let original = client.read("cn=Pilot,dc=example").await.unwrap();
+        let rename = |expected| Change::ModDn {
+            dn: original.dn.clone(),
+            new_rdn: "cn=Renamed".into(),
+            delete_old_rdn: false,
+            new_superior: Some("ou=Other,dc=example".into()),
+            expected,
+        };
+        client.apply(&rename(Some(original.clone()))).await.unwrap();
+        let writes = server.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, 0x6c);
+        let encoded = fields(&writes[0].1);
+        assert_eq!(encoded[0], (4, original.dn.as_bytes().to_vec()));
+        assert_eq!(encoded[1], (4, b"cn=Renamed".to_vec()));
+        assert_eq!(encoded[2], (1, vec![0]));
+        assert_eq!(encoded[3], (0x80, b"ou=Other,dc=example".to_vec()));
+        assert!(
+            client
+                .apply(&rename(None))
+                .await
+                .unwrap_err()
+                .contains("source snapshot")
+        );
+        let imported = client.prepare_changes(vec![rename(None)]).await.unwrap();
+        assert!(matches!(
+            &imported[0],
+            Change::ModDn {
+                expected: Some(_),
+                ..
+            }
+        ));
+        let same_parent = Change::ModDn {
+            dn: original.dn.clone(),
+            new_rdn: "cn=Another".into(),
+            delete_old_rdn: true,
+            new_superior: None,
+            expected: Some(original.clone()),
+        };
+        client.apply(&same_parent).await.unwrap();
+        let encoded = fields(&server.writes.lock().unwrap()[1].1);
+        assert_eq!(encoded.len(), 3);
+        assert_ne!(encoded[2].1, vec![0]);
+        let mut stale = original.clone();
+        stale
+            .attrs
+            .insert("description".into(), vec![b"stale".to_vec()]);
+        assert!(
+            client
+                .apply(&rename(Some(stale)))
+                .await
+                .unwrap_err()
+                .contains("changed on the server")
+        );
+        let root = Change::ModDn {
+            dn: "".into(),
+            new_rdn: "cn=x".into(),
+            delete_old_rdn: true,
+            new_superior: None,
+            expected: None,
+        };
+        assert!(client.apply(&root).await.is_err());
+        let protected = Change::ModDn {
+            dn: original.dn.clone(),
+            new_rdn: "userPassword=blocked".into(),
+            delete_old_rdn: true,
+            new_superior: None,
+            expected: None,
+        };
+        assert!(client.apply(&protected).await.is_err());
+        assert_eq!(server.writes.lock().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn individual_values_use_add_delete_operations_and_reject_credentials() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let original = client.read("cn=Pilot,dc=example").await.unwrap();
+        let change = Change::Modify {
+            dn: original.dn.clone(),
+            changes: vec![
+                AttributeChange::Add("member".into(), vec![b"cn=New,dc=example,dc=org".to_vec()]),
+                AttributeChange::Delete(
+                    "member".into(),
+                    vec![b"cn=Old,dc=example,dc=org".to_vec()],
+                ),
+            ],
+        };
+        client
+            .apply_changes(&[change], Some(&original))
+            .await
+            .unwrap();
+        let writes = server.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 1);
+        let request = fields(&writes[0].1);
+        let changes = fields(&request[1].1);
+        let add = fields(&changes[0].1);
+        let delete = fields(&changes[1].1);
+        assert_eq!(uint(&add[0].1), 0);
+        assert_eq!(uint(&delete[0].1), 1);
+        for (op, expected) in [
+            (add, b"cn=New,dc=example,dc=org"),
+            (delete, b"cn=Old,dc=example,dc=org"),
+        ] {
+            let attribute = fields(&op[1].1);
+            assert_eq!(attribute[0].1, b"member");
+            assert_eq!(fields(&attribute[1].1)[0].1, expected);
+        }
+        let blocked = Change::Modify {
+            dn: original.dn.clone(),
+            changes: vec![AttributeChange::Delete(
+                "createTimestamp".into(),
+                vec![b"20200101000000Z".to_vec()],
+            )],
+        };
+        assert!(client.apply(&blocked).await.is_err());
+        assert_eq!(server.writes.lock().unwrap().len(), 1);
+        let password = Change::Modify {
+            dn: original.dn.clone(),
+            changes: vec![AttributeChange::Replace(
+                "userPassword".into(),
+                vec![b"{SSHA}synthetic-test-only-hash".to_vec()],
+            )],
+        };
+        client.apply(&password).await.unwrap();
+        assert_eq!(server.writes.lock().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn subtree_copy_is_bounded_read_only_and_credential_free() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let changes = client
+            .copy_subtree(
+                "cn=CredentialFixture,dc=example",
+                "cn=Copy,dc=example",
+                &AtomicBool::new(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        let Change::Add(copy) = &changes[0] else {
+            panic!()
+        };
+        assert_eq!(copy.values("cn"), ["Copy"]);
+        assert!(
+            !copy
+                .attrs
+                .keys()
+                .any(|a| dirlark::model::protected_attribute(a))
+        );
+        assert!(!server.operations.lock().unwrap().contains(&0x68));
+        let error = client
+            .copy_subtree("dc=overflow", "ou=Copy,dc=example", &AtomicBool::new(false))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("250 entries"), "{error}");
+        assert!(
+            client
+                .copy_subtree(
+                    "cn=CredentialFixture,dc=example",
+                    "cn=Copy,dc=example",
+                    &AtomicBool::new(true)
+                )
+                .await
+                .is_err()
+        );
+        assert!(!server.operations.lock().unwrap().contains(&0x68));
+    });
+}
+
+#[test]
+fn draft_reads_cancel_in_flight_without_breaking_the_connection() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        for rename in [false, true] {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let trigger = cancelled.clone();
+            let stopper = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                trigger.store(true, Ordering::Release);
+            });
+            let error = tokio::time::timeout(Duration::from_secs(2), async {
+                if rename {
+                    client
+                        .prepare_changes_with_cancel(
+                            vec![Change::ModDn {
+                                dn: "dc=slow".into(),
+                                new_rdn: "dc=other".into(),
+                                delete_old_rdn: true,
+                                new_superior: None,
+                                expected: None,
+                            }],
+                            &cancelled,
+                        )
+                        .await
+                        .err()
+                        .unwrap()
+                } else {
+                    client
+                        .copy_subtree("dc=slow", "ou=Copy,dc=example", &cancelled)
+                        .await
+                        .err()
+                        .unwrap()
+                }
+            })
+            .await
+            .expect("draft read should cancel promptly");
+            assert!(error.contains("cancelled"));
+            stopper.await.unwrap();
+            assert!(client.read("cn=Pilot,dc=example").await.is_ok());
+        }
+        assert!(server.writes.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn optimistic_writes_allow_case_and_order_drift_but_reject_changed_multisets() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let original = client.read("cn=Snapshot,dc=example,dc=org").await.unwrap();
+        assert!(
+            original
+                .attrs
+                .keys()
+                .all(|name| name == &name.to_ascii_lowercase())
+        );
+        assert_eq!(
+            original.attrs["member"],
+            vec![b"one".to_vec(), b"one".to_vec(), b"two".to_vec()]
+        );
+        assert_eq!(original.attrs["jpegphoto;binary"].len(), 2);
+        assert!(original.attrs["jpegphoto;binary"].contains(&vec![255, 0]));
+        assert!(original.attrs["jpegphoto;binary"].contains(&b"ascii".to_vec()));
+        let modify = Change::Modify {
+            dn: original.dn.clone(),
+            changes: vec![AttributeChange::Add(
+                "description".into(),
+                vec![b"synthetic change".to_vec()],
+            )],
+        };
+        client
+            .apply_changes(std::slice::from_ref(&modify), Some(&original))
+            .await
+            .unwrap();
+        let rename = |expected| Change::ModDn {
+            dn: original.dn.clone(),
+            new_rdn: "cn=Renamed".into(),
+            delete_old_rdn: true,
+            new_superior: None,
+            expected: Some(expected),
+        };
+        client.apply(&rename(original.clone())).await.unwrap();
+        assert_eq!(server.writes.lock().unwrap().len(), 2);
+        let mut stale = original.clone();
+        stale.attrs.get_mut("member").unwrap().pop();
+        assert!(
+            client
+                .apply_changes(std::slice::from_ref(&modify), Some(&stale))
+                .await
+                .unwrap_err()
+                .contains("changed on the server")
+        );
+        stale = original.clone();
+        stale.attrs.get_mut("member").unwrap()[0] = b"changed".to_vec();
+        assert!(
+            client
+                .apply(&rename(stale))
+                .await
+                .unwrap_err()
+                .contains("changed on the server")
+        );
+        assert_eq!(server.writes.lock().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn search_policy_uses_wire_alias_deref_and_never_chases_referrals() {
+    use dirlark::controls::{AliasDerefPolicy as Alias, ReferralPolicy};
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let cancel = AtomicBool::new(false);
+        for (index, alias) in [
+            Alias::Never,
+            Alias::Searching,
+            Alias::Finding,
+            Alias::Always,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut query = scale_query("dc=million");
+            query.policy.alias_deref = alias;
+            let page = client.page(&query, 25, None, None, &cancel).await.unwrap();
+            assert_eq!(
+                server.searches.lock().unwrap().last().unwrap().1,
+                index as u32
+            );
+            if let Some(cursor) = page.next {
+                let mut changed = query.clone();
+                changed.policy.referral = ReferralPolicy::Ignore;
+                assert!(
+                    client
+                        .page(&changed, 25, Some(&cursor), None, &cancel)
+                        .await
+                        .err()
+                        .unwrap()
+                        .contains("another query")
+                );
+                client.close_cursor(cursor).await;
+            }
+        }
+        let mut query = scale_query("dc=referral");
+        assert!(client.page(&query, 25, None, None, &cancel).await.is_err());
+        query.policy.referral = ReferralPolicy::Ignore;
+        let page = client.page(&query, 25, None, None, &cancel).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert!(page.next.is_none());
+        assert!(page.warning.unwrap().contains("incomplete"));
+        // Snapshot-based writes remain strict even on an Ignore search/profile.
+        let mut profile = server.profile.clone();
+        profile.request_policy.referral = ReferralPolicy::Ignore;
+        profile.request_policy.alias_deref = Alias::Always;
+        let mut ignore = Directory::connect(&profile, "").await.unwrap();
+        assert_eq!(
+            ignore
+                .search(
+                    "dc=referral",
+                    ldap3::Scope::Subtree,
+                    "(objectClass=*)",
+                    vec!["cn".into()]
+                )
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(server.searches.lock().unwrap().last().unwrap().1, 3);
+        let expected = ignore.read("dc=referral").await.unwrap();
+        assert!(
+            ignore
+                .apply_changes(&[Change::Delete(expected.dn.clone())], Some(&expected))
+                .await
+                .is_err()
+        );
+        assert_eq!(server.searches.lock().unwrap().last().unwrap().1, 0);
+        assert!(server.writes.lock().unwrap().is_empty());
+        query.policy.referral = ReferralPolicy::Follow;
+        assert!(client.page(&query, 25, None, None, &cancel).await.is_err());
+        assert_eq!(server.binds.lock().unwrap().len(), 2); // Only explicitly opened sessions.
+    });
+}
+
+#[test]
+fn loaded_result_columns_and_csv_keep_credentials_masked() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let entry = client
+            .read("cn=CredentialFixture,dc=example")
+            .await
+            .unwrap();
+        let requested = vec![
+            "cn".into(),
+            "USERPASSWORD".into(),
+            "unicodePwd;binary".into(),
+        ];
+        let columns = dirlark::export::search_columns(&requested, std::slice::from_ref(&entry));
+        assert_eq!(columns, ["dn", "cn", "USERPASSWORD", "unicodePwd;binary"]);
+        let csv = dirlark::export::entries_to_csv(
+            std::slice::from_ref(&entry),
+            &dirlark::export::CsvOptions {
+                columns,
+                include_credentials: false,
+            },
+        )
+        .unwrap();
+        assert!(csv.contains("[credential hidden]"));
+        assert!(!csv.contains("synthetic-test-only-hash"));
+        assert!(!csv.contains("synthetic-unicode-pwd"));
+        assert_eq!(
+            dirlark::export::display_cell(&entry, "USERPASSWORD"),
+            "[credential hidden]"
+        );
+    });
+}
+
+#[test]
+fn worker_reports_successful_prefix_for_modification_audit() {
+    use dirlark::directory::{Request, Response, Worker};
+    async fn receive(worker: &Worker) -> Response {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok((_, response)) = worker.receiver.try_recv() {
+                    return response;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker response")
+    }
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let worker = Worker::start(eframe::egui::Context::default());
+        worker
+            .sender
+            .send((
+                0,
+                Request::Connect(
+                    server.profile.clone(),
+                    zeroize::Zeroizing::new(String::new()),
+                    false,
+                ),
+            ))
+            .unwrap();
+        assert!(matches!(receive(&worker).await, Response::Connected(..)));
+        let changes = vec![
+            Change::Add(dirlark::model::Entry {
+                dn: "cn=New,dc=example".into(),
+                attrs: [("cn".into(), vec![b"New".to_vec()])].into(),
+            }),
+            Change::Delete("cn=Denied,dc=example".into()),
+            Change::Delete("cn=Unattempted,dc=example".into()),
+        ];
+        worker
+            .sender
+            .send((
+                0,
+                Request::Apply {
+                    changes,
+                    expected: None,
+                    expected_entries: vec![],
+                    policy: Default::default(),
+                },
+            ))
+            .unwrap();
+        match receive(&worker).await {
+            Response::ApplyFailed { applied, error } => {
+                assert_eq!(applied, 1);
+                assert!(error.contains("1/3 records applied"));
+            }
+            _ => panic!("expected typed partial-write result"),
+        }
+        assert_eq!(
+            server
+                .operations
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|op| **op == 0x4a)
+                .count(),
+            1
+        );
+        worker.sender.send((0, Request::Disconnect)).unwrap();
+        assert!(matches!(receive(&worker).await, Response::Disconnected));
+    });
+}
+
+#[test]
+fn review_batch_requires_a_snapshot_for_every_target() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let unrelated_snapshot = client
+            .read("cn=CredentialFixture,dc=example")
+            .await
+            .unwrap();
+        let result = client
+            .apply_changes_with_expected_entries(
+                &[Change::Delete("cn=Pilot,dc=example".into())],
+                None,
+                &[unrelated_snapshot],
+            )
+            .await;
+        let writes = server
+            .operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| **op == 0x4a)
+            .count();
+        assert!(
+            result.is_err() && writes == 0,
+            "missing per-DN snapshot silently bypassed preflight: result={result:?}, delete operations={writes}"
+        );
+    });
+}
+
+#[test]
+fn review_batch_from_projected_search_handles_unchanged_entries() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let mut search_row = client.read("cn=Pilot,dc=example").await.unwrap();
+        search_row.attrs.retain(|key, _| key == "cn"); // Exact projection requested by the default Search UI.
+        let plan = dirlark::batch::plan_batch(
+            &[search_row],
+            &dirlark::batch::BatchOp::Modify(vec![AttributeChange::Replace(
+                "description".into(),
+                vec![b"new".to_vec()],
+            )]),
+        )
+        .unwrap();
+        let changes = plan
+            .items
+            .iter()
+            .map(|item| item.change.clone())
+            .collect::<Vec<_>>();
+        let dns = changes
+            .iter()
+            .map(|c| c.dn().to_string())
+            .collect::<Vec<_>>();
+        // Staging path: refresh projected search rows to full * / + snapshots before apply.
+        let expected = client
+            .prepare_batch_expected(&dns, &std::sync::atomic::AtomicBool::new(false))
+            .await
+            .unwrap();
+        let result = client
+            .apply_changes_with_expected_entries(&changes, None, &expected)
+            .await;
+        assert!(
+            result.is_ok(),
+            "unchanged entry is rejected because cn-only search projection is compared with full * + snapshot: {result:?}"
+        );
+    });
+}
+
+#[test]
+fn secops_operational_attrs_blocked_at_directory_boundary() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        for name in [
+            "createTimestamp",
+            "modifyTimestamp",
+            "entryUUID",
+            "entryCSN",
+            "creatorsName",
+            "modifiersName",
+            "structuralObjectClass",
+            "subschemaSubentry",
+            "hasSubordinates",
+            "ENTRYUUID;binary",
+        ] {
+            let mut entry = dirlark::model::Entry {
+                dn: "cn=Probe,dc=example".into(),
+                ..Default::default()
+            };
+            entry.attrs.insert(name.into(), vec![b"synthetic".to_vec()]);
+            assert!(
+                client.apply(&Change::Add(entry)).await.is_err(),
+                "operational add accepted: {name}"
+            );
+            assert!(
+                client
+                    .apply(&Change::Modify {
+                        dn: "cn=Pilot,dc=example".into(),
+                        changes: vec![AttributeChange::Replace(
+                            name.into(),
+                            vec![b"synthetic".to_vec()]
+                        )],
+                    })
+                    .await
+                    .is_err(),
+                "operational modify accepted: {name}"
+            );
+        }
+        assert!(server.writes.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn secops_duplicate_batch_snapshots_fail_before_writes() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let snapshot = client.read("cn=Pilot,dc=example").await.unwrap();
+        let result = client
+            .apply_changes_with_expected_entries(
+                &[Change::Delete(snapshot.dn.clone())],
+                None,
+                &[snapshot.clone(), snapshot],
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(server.writes.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn secops_controls_dispatch_by_operation_on_the_wire() {
+    runtime().block_on(async {
+        use dirlark::controls::{
+            OID_MANAGE_DSA_IT, OID_PASSWORD_POLICY, OID_PERMISSIVE_MODIFY, OID_TREE_DELETE,
+            RequestPolicy,
+        };
+        let server = Mock::start("localhost", false).await;
+        let mut profile = server.profile.clone();
+        profile.request_policy = RequestPolicy {
+            manage_dsa_it: true,
+            password_policy: true,
+            permissive_modify: true,
+            tree_delete: true,
+            ..Default::default()
+        };
+        let mut client = Directory::connect(&profile, "").await.unwrap();
+
+        // Bind should carry PasswordPolicy only among the write-oriented set.
+        let bind_ctrls = server.bind_controls.lock().unwrap().clone();
+        assert!(
+            bind_ctrls.last().is_some_and(|c| c
+                .iter()
+                .any(|(oid, crit)| { oid == OID_PASSWORD_POLICY && !*crit })),
+            "bind missing PasswordPolicy control: {bind_ctrls:?}"
+        );
+        assert!(
+            bind_ctrls.last().is_some_and(|c| {
+                !c.iter().any(|(oid, _)| oid == OID_TREE_DELETE)
+                    && !c.iter().any(|(oid, _)| oid == OID_PERMISSIVE_MODIFY)
+            }),
+            "bind must not carry TreeDelete/PermissiveModify: {bind_ctrls:?}"
+        );
+
+        // Delete: TreeDelete + ManageDsaIT; no PermissiveModify.
+        client
+            .apply(&Change::Delete("cn=Pilot,dc=example".into()))
+            .await
+            .unwrap();
+        let writes = server.writes.lock().unwrap().clone();
+        let delete = writes
+            .iter()
+            .find(|(op, _, _)| *op == 0x4a)
+            .expect("delete write missing");
+        assert!(
+            delete.2.iter().any(|(oid, _)| oid == OID_TREE_DELETE),
+            "delete missing TreeDelete: {:?}",
+            delete.2
+        );
+        assert!(
+            delete.2.iter().any(|(oid, _)| oid == OID_MANAGE_DSA_IT),
+            "delete missing ManageDsaIT: {:?}",
+            delete.2
+        );
+        assert!(
+            !delete.2.iter().any(|(oid, _)| oid == OID_PERMISSIVE_MODIFY),
+            "delete must not carry PermissiveModify: {:?}",
+            delete.2
+        );
+        assert!(
+            !delete.2.iter().any(|(oid, _)| oid == OID_PASSWORD_POLICY),
+            "delete must not carry PasswordPolicy: {:?}",
+            delete.2
+        );
+
+        // Modify: PermissiveModify + PasswordPolicy + ManageDsaIT; no TreeDelete.
+        client
+            .apply(&Change::Modify {
+                dn: "cn=CredentialFixture,dc=example".into(),
+                changes: vec![AttributeChange::Replace(
+                    "description".into(),
+                    vec![b"wire-check".to_vec()],
+                )],
+            })
+            .await
+            .unwrap();
+        let writes = server.writes.lock().unwrap().clone();
+        let modify = writes
+            .iter()
+            .rev()
+            .find(|(op, _, _)| *op == 0x66)
+            .expect("modify write missing");
+        assert!(
+            modify.2.iter().any(|(oid, _)| oid == OID_PERMISSIVE_MODIFY),
+            "modify missing PermissiveModify: {:?}",
+            modify.2
+        );
+        assert!(
+            modify.2.iter().any(|(oid, _)| oid == OID_PASSWORD_POLICY),
+            "modify missing PasswordPolicy: {:?}",
+            modify.2
+        );
+        assert!(
+            !modify.2.iter().any(|(oid, _)| oid == OID_TREE_DELETE),
+            "modify must not carry TreeDelete: {:?}",
+            modify.2
+        );
     });
 }

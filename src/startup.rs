@@ -196,6 +196,7 @@ pub fn native_options(force_software: bool) -> eframe::NativeOptions {
     let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1200.0, 800.0])
+            .with_min_inner_size([920.0, 600.0])
             .with_app_id("dirlark")
             .with_icon(window_icon()),
         ..Default::default()
@@ -307,6 +308,17 @@ mod tests {
             native_options(false).renderer,
             eframe::Renderer::Glow
         ));
+    }
+
+    #[test]
+    fn native_viewport_enforces_min_inner_size() {
+        let options = native_options(false);
+        let min = options
+            .viewport
+            .min_inner_size
+            .expect("min_inner_size must be set");
+        assert_eq!(min.x, 920.0);
+        assert_eq!(min.y, 600.0);
     }
     #[test]
     fn window_icon_decodes_to_a_square_rgba_image() {
