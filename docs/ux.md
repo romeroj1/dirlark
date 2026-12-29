@@ -34,6 +34,12 @@ Directory requests, filter and scope semantics, frozen-query behavior, page and 
 
 Write review blocks background shortcuts. Closing it resets the delete confirmation, and applying still needs a connected idle session, a non-empty draft and fresh explicit deletion consent. Keyboard traversal never fetches a whole subtree or changes the cache bound.
 
+## Entry lifecycle drafts
+
+Tree context menus and the Entry actions menu expose New Entry, Rename / Move, and Duplicate / Copy. The command palette exposes the same entry actions. The New Entry modal uses loaded objectClass inheritance to label required and optional fields while retaining manual names and attributes. All forms stage into the shared review dialog. Rename review shows source and destination DNs and requires explicit delete/rename confirmation. Closing a review clears that confirmation.
+
+Subtree copy is an explicit bounded read before a preview, with cancellation from the operation header. It never stages a partial read. Credential and operational fields are excluded from every copy. The value editor stages Add/Delete operations for individual values and prevents a later edit from silently replacing earlier changes to sibling values. Synthetic headless tests cover modal rendering at normal and compact sizes; interactive platform and assistive-technology validation remains pending.
+
 ## Backlog
 
 | Priority | Observation | Desired result |

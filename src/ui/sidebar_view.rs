@@ -97,6 +97,10 @@ pub enum Action {
     ToggleCollapse,
     OpenCommands,
     NewEntry,
+    NewChild(String),
+    Rename(String),
+    Duplicate(String),
+    CopySubtree(String),
     ImportLdif,
     ExportSubtree,
     Select(String),
@@ -116,6 +120,10 @@ pub struct Data<'a> {
     pub search_base: &'a mut String,
     pub search_scope: &'a mut usize,
     pub page_size: &'a mut u16,
+    /// Comma-separated search attributes (table columns).
+    pub search_attrs: &'a mut String,
+    /// Alias / referral / admin request controls for the next search.
+    pub request_policy: &'a mut crate::controls::RequestPolicy,
     pub search_results: &'a [Entry],
     pub search_has_more: bool,
     pub search_warning: Option<&'a str>,
@@ -137,9 +145,9 @@ pub const SEARCH_PRESETS: [(&str, &str); 4] = [
     ("OUs", "(objectClass=organizationalUnit)"),
 ];
 
-/// Paint the Rex sidebar. Returns host actions to apply after the frame.
-pub fn show(ui: &mut egui::Ui, state: &mut State, mut data: Data<'_>) -> Vec<Action> {
-    let mut actions = Vec::new();
+/// Collapsed rail or browse footer + header/`Browse | Search` chrome.
+/// Host may paint saved-searches chrome next, then call [`paint_body`].
+pub fn paint_chrome(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) -> bool {
     if state.collapsed {
         ui.vertical_centered(|ui| {
             if icons::compact(ui, icons::Icon::Sidebar, "Expand sidebar (Cmd/Ctrl+B)").clicked() {
@@ -147,28 +155,51 @@ pub fn show(ui: &mut egui::Ui, state: &mut State, mut data: Data<'_>) -> Vec<Act
                 actions.push(Action::ToggleCollapse);
             }
         });
-        return actions;
+        return false;
     }
 
-    egui::Panel::bottom("proto1-sidebar-footer")
-        .resizable(false)
-        .show_separator_line(true)
-        .show(ui, |ui| footer(ui, state, &mut actions));
+    if state.mode == SidebarMode::Browse {
+        egui::Panel::bottom("proto1-sidebar-footer")
+            .resizable(false)
+            .show_separator_line(true)
+            .show(ui, |ui| footer(ui, state, actions));
+    }
 
-    egui::CentralPanel::default()
+    egui::Panel::top("proto1-sidebar-chrome")
+        .resizable(false)
+        .show_separator_line(false)
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
-            header(ui, state, &mut actions);
+            header(ui, state, actions);
             ui.add_space(6.0);
             mode_toggle(ui, state);
             ui.add_space(6.0);
-
-            match state.mode {
-                SidebarMode::Browse => browse_body(ui, state, &mut data, &mut actions),
-                SidebarMode::Search => search_body(ui, state, &mut data, &mut actions),
-            }
         });
+    true
+}
 
+/// Browse or Search body under the chrome (and any host chrome such as saved items).
+pub fn paint_body(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    mut data: Data<'_>,
+    actions: &mut Vec<Action>,
+) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| match state.mode {
+            SidebarMode::Browse => browse_body(ui, state, &mut data, actions),
+            SidebarMode::Search => search_body(ui, state, &mut data, actions),
+        });
+}
+
+/// Paint the Rex sidebar end-to-end (tests / callers with no mid-chrome).
+#[cfg(test)]
+pub fn show(ui: &mut egui::Ui, state: &mut State, data: Data<'_>) -> Vec<Action> {
+    let mut actions = Vec::new();
+    if paint_chrome(ui, state, &mut actions) {
+        paint_body(ui, state, data, &mut actions);
+    }
     actions
 }
 
@@ -199,7 +230,7 @@ fn header(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
                         actions.push(Action::NewEntry);
                         ui.close();
                     }
-                    if ui.button("Import LDIF…").clicked() {
+                    if ui.button("Import LDIF / DSML…").clicked() {
                         actions.push(Action::ImportLdif);
                         ui.close();
                     }
@@ -259,36 +290,39 @@ fn browse_body(
     handle_list_keys(ui, state, &rows, data.overlay_open, actions);
 
     if !state.recent.is_empty() && filter.is_empty() {
-        ui.label(
+        egui::CollapsingHeader::new(
             egui::RichText::new("Recent")
                 .small()
                 .color(theme::colors(ui).muted),
-        );
-        for (dn, icon) in state.recent.iter().take(6) {
-            let label = rdn_label(dn).to_string();
-            let is_selected = selected.as_deref() == Some(dn.as_str());
-            let response = pill_row(
-                ui,
-                &Row {
-                    id: dn.clone(),
-                    label,
-                    depth: 0,
-                    icon: *icon,
-                    expandable: false,
-                    expanded: false,
-                    child_hint: None,
-                },
-                PillOpts {
-                    selected: is_selected,
-                    focused: false,
-                    show_tree: false,
-                    busy: data.busy,
-                },
-            );
-            if response.row.clicked() {
-                actions.push(Action::Select(dn.clone()));
+        )
+        .default_open(true)
+        .show(ui, |ui| {
+            for (dn, icon) in state.recent.iter().take(4) {
+                let label = rdn_label(dn).to_string();
+                let is_selected = selected.as_deref() == Some(dn.as_str());
+                let response = pill_row(
+                    ui,
+                    &Row {
+                        id: dn.clone(),
+                        label,
+                        depth: 0,
+                        icon: *icon,
+                        expandable: false,
+                        expanded: false,
+                        child_hint: None,
+                    },
+                    PillOpts {
+                        selected: is_selected,
+                        focused: false,
+                        show_tree: false,
+                        busy: data.busy,
+                    },
+                );
+                if response.row.clicked() {
+                    actions.push(Action::Select(dn.clone()));
+                }
             }
-        }
+        });
         ui.add_space(4.0);
     }
 
@@ -345,6 +379,30 @@ fn paint_browse_row(
             busy: data.busy,
         },
     );
+    response.row.context_menu(|ui| {
+        ui.add_enabled_ui(
+            !data.busy
+                && data.connected
+                && !row.id.starts_with("notice:")
+                && !row.id.starts_with("more:"),
+            |ui| {
+                for (label, action) in [
+                    ("New Entry...", Action::NewChild(row.id.clone())),
+                    ("Rename / Move...", Action::Rename(row.id.clone())),
+                    (
+                        "Duplicate / Copy Entry...",
+                        Action::Duplicate(row.id.clone()),
+                    ),
+                    ("Copy Subtree...", Action::CopySubtree(row.id.clone())),
+                ] {
+                    if ui.button(label).clicked() {
+                        actions.push(action);
+                        ui.close();
+                    }
+                }
+            },
+        );
+    });
     if response.caret_clicked {
         actions.push(Action::ToggleExpand(row.id.clone()));
     } else if response.row.clicked() {
@@ -359,23 +417,53 @@ fn search_body(
     data: &mut Data<'_>,
     actions: &mut Vec<Action>,
 ) {
+    egui::ScrollArea::vertical()
+        .id_salt("proto1-sidebar-search")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            search_body_inner(ui, state, data, actions);
+        });
+}
+
+fn search_body_inner(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    data: &mut Data<'_>,
+    actions: &mut Vec<Action>,
+) {
     ui.label(
         egui::RichText::new("LDAP filter")
             .small()
             .color(theme::colors(ui).muted),
     );
-    let filter_response = ui.add(
-        egui::TextEdit::singleline(data.search_filter)
-            .id_salt("proto1-search-filter")
-            .hint_text("(objectClass=*)")
-            .desired_width(f32::INFINITY),
-    );
+    let filter_invalid = data.filter_error.is_some();
+    let filter_response = ui
+        .scope(|ui| {
+            if filter_invalid {
+                let error = theme::colors(ui).error;
+                let stroke = egui::Stroke::new(1.0, error);
+                ui.visuals_mut().widgets.inactive.bg_stroke = stroke;
+                ui.visuals_mut().widgets.hovered.bg_stroke = stroke;
+                ui.visuals_mut().widgets.active.bg_stroke = stroke;
+                ui.visuals_mut().widgets.open.bg_stroke = stroke;
+            }
+            ui.add(
+                egui::TextEdit::singleline(data.search_filter)
+                    .id_salt("proto1-search-filter")
+                    .hint_text("(objectClass=*)")
+                    .desired_width(f32::INFINITY),
+            )
+        })
+        .inner;
     if state.focus_search_filter {
         filter_response.request_focus();
         state.focus_search_filter = false;
     }
     if filter_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         actions.push(Action::RunSearch);
+    }
+    if let Some(err) = data.filter_error {
+        ui.colored_label(theme::colors(ui).error, egui::RichText::new(err).small());
     }
 
     ui.horizontal(|ui| {
@@ -396,28 +484,44 @@ fn search_body(
                     ui.selectable_value(data.search_scope, index, *label);
                 }
             });
-        if theme::primary(
-            ui,
-            &icons::Icon::Search.text("Search"),
-            data.connected && !data.busy,
-        )
-        .clicked()
-        {
+        let search_enabled = data.connected && !data.busy && data.filter_error.is_none();
+        let mut search_response =
+            theme::primary(ui, &icons::Icon::Search.text("Search"), search_enabled);
+        if let Some(err) = data.filter_error {
+            search_response = search_response.on_disabled_hover_text(err);
+        }
+        if search_response.clicked() {
             actions.push(Action::RunSearch);
         }
     });
 
     ui.horizontal_wrapped(|ui| {
         for (label, filter) in SEARCH_PRESETS {
-            if ui.small_button(label).clicked() {
+            if ui
+                .add(egui::Button::selectable(
+                    data.search_filter.as_str() == filter,
+                    label,
+                ))
+                .clicked()
+            {
                 *data.search_filter = filter.to_string();
             }
         }
     });
 
-    egui::CollapsingHeader::new("Options")
+    egui::CollapsingHeader::new("Search options")
         .default_open(false)
         .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Attributes (comma separated; empty = cn)")
+                    .small()
+                    .color(theme::colors(ui).muted),
+            );
+            ui.add(
+                egui::TextEdit::singleline(data.search_attrs)
+                    .hint_text("cn,mail,uid")
+                    .desired_width(f32::INFINITY),
+            );
             ui.label(
                 egui::RichText::new("Base DN")
                     .small()
@@ -429,58 +533,32 @@ fn search_body(
                     .desired_width(f32::INFINITY),
             );
             page_size_row(ui, data.page_size, data.busy);
+            super::policy_controls(ui, data.request_policy);
+            super::admin_control_toggles(ui, data.request_policy);
         });
-
-    if let Some(err) = data.filter_error {
-        ui.colored_label(theme::colors(ui).error, err);
-    }
 
     if let Some(warning) = data.search_warning {
         ui.small(warning);
     }
 
-    let results: Vec<Row> = data
-        .search_results
-        .iter()
-        .map(|entry| Row {
-            id: entry.dn.clone(),
-            label: rdn_label(&entry.dn).to_string(),
-            depth: 0,
-            icon: icons::node_icon(&entry.values("objectClass"), &entry.dn),
-            expandable: false,
-            expanded: false,
-            child_hint: None,
-        })
-        .collect();
+    // Keyboard Up/Down/Enter for search results lives in `search_results_main`
+    // (main pane). Do not drive an invisible focus list here.
 
-    handle_list_keys(ui, state, &results, data.overlay_open, actions);
-
-    egui::ScrollArea::vertical()
-        .id_salt("proto1-sidebar-search")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if results.is_empty() {
-                ui.small("Run a search to list matching entries here.");
-                return;
-            }
-            for (index, row) in results.iter().enumerate() {
-                let is_selected = data.selected_dn == Some(row.id.as_str());
-                let focused = state.focus_index == Some(index);
-                let response = pill_row(
-                    ui,
-                    row,
-                    PillOpts {
-                        selected: is_selected,
-                        focused,
-                        show_tree: false,
-                        busy: data.busy,
-                    },
-                );
-                if response.row.clicked() {
-                    state.focus_index = Some(index);
-                    actions.push(Action::Select(row.id.clone()));
-                }
-            }
+    if !data.search_results.is_empty() {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.small(
+                egui::RichText::new(format!(
+                    "{} result{} shown in main pane",
+                    data.search_results.len(),
+                    if data.search_results.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ))
+                .color(theme::colors(ui).muted),
+            );
             if data.search_has_more
                 && ui
                     .add_enabled(!data.busy, egui::Button::new("Load more…"))
@@ -489,6 +567,7 @@ fn search_body(
                 actions.push(Action::LoadMoreSearch);
             }
         });
+    }
 }
 
 fn footer(ui: &mut egui::Ui, state: &mut State, actions: &mut Vec<Action>) {
@@ -778,32 +857,115 @@ pub fn rdn_label(dn: &str) -> &str {
         .unwrap_or(dn)
 }
 
-/// Validate a filter string for the sidebar Search mode (empty is allowed; unbalanced parens fail).
-pub fn validate_filter(filter: &str) -> Result<(), String> {
+/// Friendly inline message plus Operation-log detail for an invalid LDAP filter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterError {
+    /// Shown under the LDAP filter field.
+    pub user_message: String,
+    /// Written to the Operation log when Search / Save is attempted while invalid.
+    pub log_detail: String,
+}
+
+impl FilterError {
+    fn new(user_message: impl Into<String>, log_detail: impl Into<String>) -> Self {
+        Self {
+            user_message: user_message.into(),
+            log_detail: log_detail.into(),
+        }
+    }
+}
+
+/// Validate a filter string for the sidebar Search mode.
+/// Empty is allowed (drafting); non-empty filters must satisfy [`crate::model::bounded_filter`].
+pub fn validate_filter(filter: &str) -> Result<(), FilterError> {
     let trimmed = filter.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    let mut depth = 0i32;
-    for ch in trimmed.chars() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
+    diagnose_filter(trimmed)
+}
+
+/// Structural diagnosis matching [`crate::model::bounded_filter`] rules.
+fn diagnose_filter(filter: &str) -> Result<(), FilterError> {
+    let bytes = filter.as_bytes();
+    if bytes.contains(&0) {
+        return Err(FilterError::new(
+            "Remove null bytes from the filter.",
+            "filter contains NUL byte",
+        ));
+    }
+    if bytes.len() > 4096 {
+        return Err(FilterError::new(
+            "Shorten the filter to 4 KiB or less.",
+            format!("filter length {} exceeds 4096 bytes", bytes.len()),
+        ));
+    }
+    if bytes[0] != b'(' {
+        return Err(FilterError::new(
+            "Wrap the filter in parentheses, e.g. (cn=alice) or (|(cn=a)(uid=b)).",
+            "filter does not start with '('",
+        ));
+    }
+
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 2 >= bytes.len()
+                    || !bytes[i + 1].is_ascii_hexdigit()
+                    || !bytes[i + 2].is_ascii_hexdigit()
+                {
+                    return Err(FilterError::new(
+                        "Use a valid hex escape after \\, e.g. \\2a for *.",
+                        format!("invalid \\xx escape at byte {i}"),
+                    ));
+                }
+                i += 2;
+            }
+            b'(' => {
+                depth += 1;
+                if depth > 24 {
+                    return Err(FilterError::new(
+                        "Simplify the filter; nesting is limited to 24 levels.",
+                        format!("filter nesting depth exceeds 24 at byte {i}"),
+                    ));
+                }
+            }
+            b')' => {
+                if depth == 0 {
+                    return Err(FilterError::new(
+                        "Remove the extra closing parenthesis.",
+                        format!("extra ')' at byte {i}"),
+                    ));
+                }
                 depth -= 1;
-                if depth < 0 {
-                    return Err("Unbalanced filter parentheses".into());
+                if depth == 0 && i + 1 != bytes.len() {
+                    return Err(FilterError::new(
+                        "Combine multiple filters with (&...) or (|...), e.g. (&(a=1)(b=2)).",
+                        format!("adjacent filter content after byte {i}"),
+                    ));
                 }
             }
             _ => {}
         }
+        i += 1;
     }
     if depth != 0 {
-        return Err("Unbalanced filter parentheses".into());
+        return Err(FilterError::new(
+            "Close all parentheses in the filter.",
+            format!("unclosed '(' ({depth} level(s) still open)"),
+        ));
     }
-    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
-        return Err("LDAP filter must be wrapped in parentheses".into());
+    // Mirrors bounded_filter: only accept when the walk succeeds.
+    if crate::model::bounded_filter(filter) {
+        Ok(())
+    } else {
+        Err(FilterError::new(
+            "Use a single framed LDAP filter.",
+            "filter failed bounded_filter checks",
+        ))
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -906,6 +1068,89 @@ mod tests {
     }
 
     #[test]
+    fn filter_validation_aligns_with_bounded_filter() {
+        for filter in [
+            "(uid=johann.romero)",
+            "(&(objectClass=inetOrgPerson)(sn=Romero))",
+        ] {
+            assert!(
+                validate_filter(filter).is_ok(),
+                "validate_filter rejected {filter}"
+            );
+            assert!(
+                crate::model::bounded_filter(filter),
+                "bounded_filter rejected {filter}"
+            );
+        }
+        assert!(validate_filter("(a=1)(b=2)").is_err());
+        assert!(!crate::model::bounded_filter("(a=1)(b=2)"));
+        assert!(validate_filter("(cn=\\zz)").is_err());
+        assert!(!crate::model::bounded_filter("(cn=\\zz)"));
+        assert!(validate_filter(&format!("(cn={})", "a".repeat(4096))).is_err());
+    }
+
+    #[test]
+    fn filter_diagnosis_reports_structural_cases() {
+        let missing = validate_filter("cn=alice").expect_err("missing parens");
+        assert!(
+            missing.user_message.contains("parentheses"),
+            "{}",
+            missing.user_message
+        );
+        assert!(missing.log_detail.contains("start"));
+
+        let or_plain = validate_filter("a or b").expect_err("plain or");
+        assert!(or_plain.user_message.contains("parentheses"));
+
+        let adjacent = validate_filter("(a=1)(b=2)").expect_err("adjacent");
+        assert!(
+            adjacent.user_message.contains("Combine"),
+            "{}",
+            adjacent.user_message
+        );
+        assert!(adjacent.log_detail.contains("adjacent"));
+
+        let adjacent_or = validate_filter("(uid=x) or (sn=y)").expect_err("adjacent or");
+        assert!(
+            adjacent_or.user_message.contains("Combine"),
+            "{}",
+            adjacent_or.user_message
+        );
+
+        let unclosed = validate_filter("(cn=a").expect_err("unclosed");
+        assert!(
+            unclosed.user_message.contains("Close all parentheses"),
+            "{}",
+            unclosed.user_message
+        );
+
+        let bad_escape = validate_filter("(cn=\\zz)").expect_err("bad escape");
+        assert!(
+            bad_escape.user_message.contains("hex escape"),
+            "{}",
+            bad_escape.user_message
+        );
+        assert!(bad_escape.log_detail.contains("escape"));
+
+        let oversized = validate_filter(&format!("(cn={})", "a".repeat(4096))).expect_err("size");
+        assert!(
+            oversized.user_message.contains("4 KiB"),
+            "{}",
+            oversized.user_message
+        );
+
+        let with_nul = validate_filter("(cn=a\0b)").expect_err("nul");
+        assert!(
+            with_nul.user_message.contains("null"),
+            "{}",
+            with_nul.user_message
+        );
+
+        assert!(validate_filter("(objectClass=*)").is_ok());
+        assert!(validate_filter("(&(a=1)(b=2))").is_ok());
+    }
+
+    #[test]
     fn overlay_open_blocks_list_key_consume() {
         assert!(list_keys_blocked(false, true));
         assert!(list_keys_blocked(true, false));
@@ -1003,6 +1248,8 @@ mod tests {
         let mut search_base = String::new();
         let mut search_scope = 2usize;
         let mut page_size = 50u16;
+        let mut search_attrs = String::new();
+        let mut request_policy = crate::controls::RequestPolicy::default();
         let mut actions = Vec::new();
         let out = ctx.run_ui(screen_input(events), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1018,6 +1265,8 @@ mod tests {
                         search_base: &mut search_base,
                         search_scope: &mut search_scope,
                         page_size: &mut page_size,
+                        search_attrs: &mut search_attrs,
+                        request_policy: &mut request_policy,
                         search_results: &[],
                         search_has_more: false,
                         search_warning: None,

@@ -31,9 +31,22 @@ pub struct Query {
     pub attrs: Vec<String>,
     pub sort: String,
     pub ordering_rule: String,
+    pub policy: crate::controls::RequestPolicy,
 }
 impl Query {
     pub fn validate(&self, size: u16) -> Result<(), String> {
+        if self.policy.referral == crate::controls::ReferralPolicy::Follow {
+            return Err("Referral following is not supported; choose Reject or Ignore".into());
+        }
+        if self.attrs.len() >= crate::export::MAX_CSV_COLUMNS
+            || self.attrs.iter().any(|name| {
+                name.len() > 256
+                    || (!matches!(name.as_str(), "*" | "+" | "1.1")
+                        && !crate::model::valid_attribute(name))
+            })
+        {
+            return Err("Choose at most 255 valid attribute columns".into());
+        }
         if !crate::model::bounded_filter(&self.filter) {
             return Err("Use one valid LDAP filter, at most 4 KiB and 24 nested levels".into());
         }
@@ -290,6 +303,7 @@ mod tests {
             attrs: vec![],
             sort: "uid".into(),
             ordering_rule: String::new(),
+            policy: Default::default(),
         };
         for rule in [
             "2..5",

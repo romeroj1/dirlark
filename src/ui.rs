@@ -1,18 +1,26 @@
 mod about;
+mod audit_view;
+mod batch_modal;
 mod certificate_view;
 mod command_palette;
+mod connection_tabs;
+mod diff_modal;
 mod draft_drawer;
+mod entry_dialog;
 mod entry_view;
 #[cfg(debug_assertions)]
 pub mod evidence;
 mod icons;
 mod ldif_modal;
 mod output;
+mod profile_io;
+mod saved_items;
 mod schema_modal;
 mod shortcuts;
 mod shortcuts_modal;
 mod sidebar_view;
 mod theme;
+mod value_view;
 #[cfg(test)]
 use crate::model::{equality_filter, valid_attribute};
 use crate::{
@@ -69,8 +77,8 @@ fn security_tone(failed: bool, seconds_left: Option<i64>, hostname_skipped: bool
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum StatusSeverity {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum StatusSeverity {
     #[default]
     Info,
     Warning,
@@ -166,9 +174,19 @@ pub struct Workspace {
     palette_query: String,
     palette_selection: usize,
     schema_modal_open: bool,
+    entry_dialog: Option<entry_dialog::Dialog>,
+    pending_entry_action: Option<(entry_dialog::Kind, String, bool)>,
+    draft_read_cancel: Option<Arc<AtomicBool>>,
     shortcuts_modal_open: bool,
     ldif_modal_open: bool,
     operation_log_open: bool,
+    audit_tab: usize,
+    show_search_results_in_main: bool,
+    audit: crate::audit_log::AuditLog,
+    logging_search: Option<Query>,
+    saved_search_name: String,
+    export_dialog: Option<saved_items::ExportDialog>,
+    parsed_schema: crate::schema_parser::Schema,
     draft_drawer_open: bool,
     /// Show updater feedback in the header pill (menu check or in-pill retry).
     update_feedback: bool,
@@ -209,7 +227,6 @@ pub struct Workspace {
     tls_selected: usize,
     tls_pem_path: String,
     tls_pem_path_focused: bool,
-    attributes_height: f32,
     base: String,
     filter: String,
     attrs: String,
@@ -232,9 +249,19 @@ pub struct Workspace {
     remove_attribute: bool,
     pending: Vec<Change>,
     expected: Option<Entry>,
+    /// Batch optimistic snapshots keyed by DN (from `batch::PlannedChange`).
+    expected_entries: Vec<Entry>,
     preview: bool,
     destructive_confirmed: bool,
+    batch_modal: Option<batch_modal::State>,
+    diff_modal: Option<diff_modal::State>,
+    profile_io_modal: Option<profile_io::State>,
+    /// Parked connection tabs (active session stays on `Workspace` fields).
+    connection_tabs: Vec<connection_tabs::ParkedSession>,
+    active_tab_id: uuid::Uuid,
     transfer: String,
+    /// Last offline LDIF validation diagnostics (shown in LDIF modal).
+    ldif_diagnostics: Vec<crate::ldif_validate::Diagnostic>,
     file: String,
     schema: Vec<Entry>,
     schema_filter: String,
@@ -261,6 +288,24 @@ impl Workspace {
 
     fn run_palette_command(&mut self, ctx: &egui::Context, command: command_palette::Command) {
         match command {
+            command_palette::Command::NewEntry => self.open_entry_dialog(
+                entry_dialog::Kind::New,
+                self.selected
+                    .as_ref()
+                    .map(|e| e.dn.clone())
+                    .unwrap_or_else(|| self.base.clone()),
+                false,
+            ),
+            command_palette::Command::RenameEntry => {
+                if let Some(entry) = &self.selected {
+                    self.open_entry_dialog(entry_dialog::Kind::Rename, entry.dn.clone(), false);
+                }
+            }
+            command_palette::Command::CopyEntry => {
+                if let Some(entry) = &self.selected {
+                    self.open_entry_dialog(entry_dialog::Kind::Copy, entry.dn.clone(), false);
+                }
+            }
             command_palette::Command::Browse => {
                 self.sidebar.collapsed = false;
                 self.sidebar.set_mode(sidebar_view::SidebarMode::Browse);
@@ -273,6 +318,10 @@ impl Workspace {
             }
             command_palette::Command::Schema => self.schema_modal_open = true,
             command_palette::Command::Ldif => self.ldif_modal_open = true,
+            command_palette::Command::Batch => self.open_batch_modal(),
+            command_palette::Command::Compare => self.open_diff_modal(),
+            command_palette::Command::ImportProfiles => self.open_profile_import(),
+            command_palette::Command::ExportProfiles => self.open_profile_export(),
             command_palette::Command::Connection => {
                 self.connection_popover_open = true;
             }
@@ -416,7 +465,7 @@ impl Workspace {
                 }
             }
             ui.separator();
-            ui.small("↑ / ↓ navigate · Enter run · Esc close");
+            ui.small("Up / Down navigate · Enter run · Esc close");
         });
         if let Some(dn) = chosen_dn {
             self.palette_open = false;
@@ -608,9 +657,19 @@ impl Workspace {
             palette_query: String::new(),
             palette_selection: 0,
             schema_modal_open: false,
+            entry_dialog: None,
+            pending_entry_action: None,
+            draft_read_cancel: None,
             shortcuts_modal_open: false,
             ldif_modal_open: false,
             operation_log_open: false,
+            audit_tab: 0,
+            show_search_results_in_main: false,
+            audit: Default::default(),
+            logging_search: None,
+            saved_search_name: String::new(),
+            export_dialog: None,
+            parsed_schema: Default::default(),
             draft_drawer_open: false,
             update_feedback: false,
             update_pill_dismissed: false,
@@ -647,9 +706,8 @@ impl Workspace {
             tls_selected: 0,
             tls_pem_path: String::new(),
             tls_pem_path_focused: false,
-            attributes_height: DEFAULT_ATTRIBUTES_HEIGHT,
             filter: "(objectClass=*)".into(),
-            attrs: "*".into(),
+            attrs: "cn".into(),
             scope: 2,
             query_details: false,
             quick_search: String::new(),
@@ -665,9 +723,16 @@ impl Workspace {
             remove_attribute: false,
             pending: vec![],
             expected: None,
+            expected_entries: vec![],
             preview: false,
             destructive_confirmed: false,
+            batch_modal: None,
+            diff_modal: None,
+            profile_io_modal: None,
+            connection_tabs: Vec::new(),
+            active_tab_id: uuid::Uuid::new_v4(),
             transfer: String::new(),
+            ldif_diagnostics: Vec::new(),
             file: String::new(),
             schema: vec![],
             schema_filter: String::new(),
@@ -706,7 +771,9 @@ impl Workspace {
     }
 
     fn any_overlay_open(&self) -> bool {
-        self.palette_open
+        self.export_dialog.is_some()
+            || self.entry_dialog.is_some()
+            || self.palette_open
             || self.connection_popover_open
             || self.schema_modal_open
             || self.ldif_modal_open
@@ -715,10 +782,19 @@ impl Workspace {
             || self.certificate_viewer.is_some()
             || self.preview
             || self.tls_panel_open
+            || self.batch_modal.is_some()
+            || self.diff_modal.is_some()
+            || self.profile_io_modal.is_some()
     }
 
     /// Close the topmost overlay. Returns true when Esc was consumed.
     fn close_top_overlay(&mut self) -> bool {
+        if self.export_dialog.take().is_some() {
+            return true;
+        }
+        if self.entry_dialog.take().is_some() {
+            return true;
+        }
         if self.about_open {
             self.about_open = false;
             return true;
@@ -772,6 +848,7 @@ impl Workspace {
         if self.pending.is_empty() {
             self.pending = vec![change];
             self.expected = self.selected.clone().filter(|entry| entry.dn == dn);
+            self.expected_entries.clear();
             self.preview = false;
             self.draft_drawer_open = true;
             self.destructive_confirmed = false;
@@ -779,6 +856,15 @@ impl Workspace {
         }
         if self.pending.iter().any(|pending| pending.dn() != dn) {
             self.warn("Apply or discard the current draft first".into());
+            return false;
+        }
+        if !matches!(&change, Change::Modify { .. })
+            || self
+                .pending
+                .iter()
+                .any(|c| !matches!(c, Change::Modify { .. }))
+        {
+            self.warn("Apply or discard the existing entry operation first".into());
             return false;
         }
         match change {
@@ -789,16 +875,22 @@ impl Workspace {
                 if let Some(Change::Modify { changes, .. }) = self.pending.iter_mut().find(
                     |pending| matches!(pending, Change::Modify { dn, .. } if *dn == change_dn),
                 ) {
+                    let mut merged = changes.clone();
                     for new_change in new_changes {
                         let name = Self::attr_change_name(&new_change);
-                        if let Some(index) = changes.iter().position(|existing| {
-                            Self::attr_change_name(existing).eq_ignore_ascii_case(name)
-                        }) {
-                            changes[index] = new_change;
-                        } else {
-                            changes.push(new_change);
+                        let full = matches!(&new_change, AttributeChange::Replace(..))
+                            || matches!(&new_change, AttributeChange::Delete(_, values) if values.is_empty());
+                        if full {
+                            merged.retain(|old| !Self::attr_change_name(old).eq_ignore_ascii_case(name));
+                        } else if merged.iter().any(|old| Self::attr_change_name(old).eq_ignore_ascii_case(name)
+                            && (matches!(old, AttributeChange::Replace(..)) || matches!(old, AttributeChange::Delete(_, values) if values.is_empty())))
+                            || merged.contains(&new_change) {
+                            self.warn("Attribute has a conflicting staged operation; review it before editing again".into());
+                            return false;
                         }
+                        merged.push(new_change);
                     }
+                    *changes = merged;
                 } else {
                     self.pending.push(Change::Modify {
                         dn: change_dn,
@@ -822,10 +914,12 @@ impl Workspace {
             return;
         }
         if let Request::Apply { changes, .. } = &request
-            && changes.iter().any(|c| matches!(c, Change::Delete(_)))
+            && changes
+                .iter()
+                .any(|c| matches!(c, Change::Delete(_) | Change::ModDn { .. }))
             && !self.destructive_confirmed
         {
-            self.fail("Explicitly confirm entry deletion before applying".into());
+            self.fail("Explicitly confirm delete or rename operations before applying".into());
             return;
         }
         if matches!(request, Request::Read(_)) && !self.pending.is_empty() {
@@ -850,8 +944,15 @@ impl Workspace {
         }
     }
     fn cancel_page(&mut self) {
+        if let Some(token) = self.draft_read_cancel.take() {
+            token.store(true, Ordering::Release);
+            self.generation += 1;
+            self.busy = false;
+            self.warn("Draft preparation cancelled; nothing was staged".into());
+        }
         if let Some((key, token)) = self.active_page.take() {
             token.store(true, Ordering::Release);
+            self.finish_search_log(0, crate::audit_log::LogOutcome::Cancelled);
             // Abandon can invalidate a forward cookie; never retry it after cancellation.
             self.pages.remove(&key);
             self.generation += 1;
@@ -876,6 +977,7 @@ impl Workspace {
         }
         let token = Arc::new(AtomicBool::new(false));
         let release = std::mem::take(&mut self.release);
+        let log_query = (key == Key::Search).then(|| query.clone());
         self.send(Request::Page {
             key: key.clone(),
             query,
@@ -887,6 +989,7 @@ impl Workspace {
             release,
         });
         if self.busy {
+            self.logging_search = log_query;
             self.active_page = Some((key, token));
         }
     }
@@ -906,6 +1009,7 @@ impl Workspace {
                 attrs: vec!["numSubordinates".into(), "objectClass".into()],
                 sort: self.sort.clone(),
                 ordering_rule: self.ordering_rule.clone(),
+                policy: Default::default(),
             },
             self.page_size,
             None,
@@ -914,6 +1018,11 @@ impl Workspace {
         );
     }
     fn clear_data(&mut self) {
+        if let Some(token) = self.draft_read_cancel.take() {
+            token.store(true, Ordering::Release);
+        }
+        self.entry_dialog = None;
+        self.pending_entry_action = None;
         if let Some((_, token)) = self.active_page.take() {
             token.store(true, Ordering::Release);
         }
@@ -925,8 +1034,13 @@ impl Workspace {
         self.pending_read = None;
         self.certificate_viewer = None;
         self.schema.clear();
+        self.parsed_schema = Default::default();
+        self.export_dialog = None;
+        self.audit.clear();
+        self.logging_search = None;
         self.pending.clear();
         self.expected = None;
+        self.expected_entries.clear();
         self.transfer.clear();
         self.include_credentials = false;
         self.preview = false;
@@ -1028,6 +1142,7 @@ impl Workspace {
             Response::Closed => {}
             Response::Page(key, query, size, page, reset) => {
                 let count = page.entries.len();
+                self.finish_search_log(count, crate::audit_log::LogOutcome::Ok);
                 let mode = page.mode;
                 let total = page.total;
                 let has_more = page.next.is_some();
@@ -1079,12 +1194,76 @@ impl Workspace {
                 self.preview = false;
                 self.tab = 0;
                 self.note("Entry loaded".into());
+                if let Some((kind, dn, subtree)) = self.pending_entry_action.take()
+                    && self.selected.as_ref().is_some_and(|e| e.dn == dn)
+                {
+                    self.open_entry_dialog(kind, dn, subtree);
+                }
+            }
+            Response::CopyStaged(changes) | Response::ChangesPrepared(changes) => {
+                self.draft_read_cancel = None;
+                if !self.pending.is_empty() {
+                    self.warn(
+                        "Draft was not staged: apply or discard the existing draft first".into(),
+                    );
+                } else {
+                    self.pending = changes;
+                    self.expected = None;
+                    self.expected_entries.clear();
+                    self.preview = true;
+                    self.destructive_confirmed = false;
+                }
+            }
+            Response::BatchPrepared {
+                changes,
+                expected_entries,
+            } => {
+                self.draft_read_cancel = None;
+                if !self.pending.is_empty() {
+                    self.warn(
+                        "Draft was not staged: apply or discard the existing draft first".into(),
+                    );
+                } else {
+                    self.pending = changes;
+                    self.expected = None;
+                    self.expected_entries = expected_entries;
+                    self.preview = true;
+                    self.destructive_confirmed = false;
+                    self.draft_drawer_open = true;
+                    self.note(format!(
+                        "Staged batch with {} full-entry snapshot(s) for optimistic apply",
+                        self.expected_entries.len()
+                    ));
+                }
             }
             Response::Schema(entries) => {
+                self.parsed_schema = crate::schema_parser::Schema::parse(&entries);
                 self.schema = entries;
+                if let Some(dialog) = &mut self.entry_dialog {
+                    dialog.set_schema(&self.schema);
+                }
                 self.note("Schema loaded".into());
             }
             Response::Applied(count) => {
+                for change in self.pending.iter().take(count) {
+                    self.audit
+                        .push_modification(change, crate::audit_log::LogOutcome::Ok);
+                }
+                for change in &self.pending {
+                    if let Change::ModDn {
+                        dn,
+                        new_rdn,
+                        new_superior,
+                        ..
+                    } = change
+                        && let Some(selected) = &mut self.selected
+                        && selected.dn == *dn
+                        && let Ok(target) = crate::dn::renamed(dn, new_rdn, new_superior.as_deref())
+                    {
+                        selected.dn = target;
+                    }
+                }
+                self.pages.clear();
                 let deleted = self.selected.as_ref().is_some_and(|e| {
                     self.pending
                         .iter()
@@ -1096,6 +1275,7 @@ impl Workspace {
                 }
                 self.pending.clear();
                 self.expected = None;
+                self.expected_entries.clear();
                 self.preview = false;
                 self.note(format!(
                     "Applied {count} records; reload to inspect server values"
@@ -1146,7 +1326,29 @@ impl Workspace {
                     .into(),
                 );
             }
+            Response::ApplyFailed { applied, error } => {
+                for change in self.pending.iter().take(applied) {
+                    self.audit
+                        .push_modification(change, crate::audit_log::LogOutcome::Ok);
+                }
+                if let Some(failed) = self.pending.get(applied) {
+                    self.audit.push_modification(
+                        failed,
+                        crate::audit_log::LogOutcome::Error("Write failed".into()),
+                    );
+                }
+                self.pages.clear();
+                self.preview = false;
+                self.destructive_confirmed = false;
+                self.fail(error);
+            }
             Response::Error(message) => {
+                self.finish_search_log(
+                    0,
+                    crate::audit_log::LogOutcome::Error("Search failed".into()),
+                );
+                self.draft_read_cancel = None;
+                self.pending_entry_action = None;
                 self.connecting_saves_or_uses_keychain = false;
                 if message.contains("not found in the OS keychain") {
                     self.profile.password_saved = false;
@@ -1174,6 +1376,17 @@ impl Workspace {
                 }
                 self.fail(message);
             }
+        }
+    }
+    fn finish_search_log(&mut self, count: usize, outcome: crate::audit_log::LogOutcome) {
+        if let Some(query) = self.logging_search.take() {
+            self.audit.push_search(
+                query.base,
+                ["Base", "One", "Subtree"][usize::from(query.scope.min(2))],
+                query.filter,
+                count,
+                outcome,
+            );
         }
     }
     fn saved_profile(&self) -> Option<&Profile> {
@@ -1344,6 +1557,9 @@ impl Workspace {
         }
     }
     fn connection_fields(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(!self.connected && !self.busy, |ui| {
+            policy_controls(ui, &mut self.profile.request_policy)
+        });
         // Enter in a connection field submits, like a login form. Profile name is excluded.
         let mut submit = false;
         let mut forget = false;
@@ -1695,6 +1911,31 @@ impl Workspace {
         }
     }
     fn proto1_sidebar(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+        if !sidebar_view::paint_chrome(ui, &mut self.sidebar, &mut actions) {
+            for action in actions {
+                self.apply_sidebar_action(action);
+            }
+            return;
+        }
+        // Saved searches sit under Browse|Search and above Filter / Search options.
+        if self.sidebar.mode == sidebar_view::SidebarMode::Search {
+            egui::Panel::top("proto1-saved-items")
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .stroke(theme::panel_stroke(ui))
+                        .corner_radius(6.0)
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            self.saved_items(ui);
+                        });
+                    ui.add_space(6.0);
+                });
+        }
+
         let browse_rows = self.sidebar_browse_rows();
         let search_entries: Vec<Entry> = self
             .pages
@@ -1707,16 +1948,14 @@ impl Workspace {
             .get(&Key::Search)
             .is_some_and(|q| q.next.is_some());
         let search_warning = self.pages.get(&Key::Search).and_then(|q| q.warning.clone());
-        let filter_error = sidebar_view::validate_filter(&self.filter)
-            .err()
-            .unwrap_or_default();
+        let filter_error = sidebar_view::validate_filter(&self.filter).err();
         let selected_dn = self
             .pending_read
             .as_deref()
             .or_else(|| self.selected.as_ref().map(|e| e.dn.as_str()));
         let mut painted_browse = 0usize;
         let overlay_open = self.any_overlay_open();
-        let actions = {
+        {
             let data = sidebar_view::Data {
                 busy: self.busy,
                 connected: self.connected,
@@ -1726,19 +1965,17 @@ impl Workspace {
                 search_base: &mut self.base,
                 search_scope: &mut self.scope,
                 page_size: &mut self.page_size,
+                search_attrs: &mut self.attrs,
+                request_policy: &mut self.profile.request_policy,
                 search_results: &search_entries,
                 search_has_more,
                 search_warning: search_warning.as_deref(),
-                filter_error: if filter_error.is_empty() {
-                    None
-                } else {
-                    Some(filter_error.as_str())
-                },
+                filter_error: filter_error.as_ref().map(|err| err.user_message.as_str()),
                 overlay_open,
                 painted_browse: Some(&mut painted_browse),
             };
-            sidebar_view::show(ui, &mut self.sidebar, data)
-        };
+            sidebar_view::paint_body(ui, &mut self.sidebar, data, &mut actions);
+        }
         #[cfg(test)]
         {
             self.rendered_rows.1 += painted_browse;
@@ -1794,9 +2031,25 @@ impl Workspace {
         match action {
             sidebar_view::Action::ToggleCollapse => {}
             sidebar_view::Action::OpenCommands => self.open_palette(),
-            sidebar_view::Action::NewEntry => {
-                self.ldif_modal_open = true;
-                self.note("Draft a new entry as LDIF add, then Preview".into());
+            sidebar_view::Action::NewEntry => self.open_entry_dialog(
+                entry_dialog::Kind::New,
+                self.selected
+                    .as_ref()
+                    .map(|e| e.dn.clone())
+                    .unwrap_or_else(|| self.base.clone()),
+                false,
+            ),
+            sidebar_view::Action::NewChild(dn) => {
+                self.open_entry_dialog(entry_dialog::Kind::New, dn, false)
+            }
+            sidebar_view::Action::Rename(dn) => {
+                self.open_entry_dialog(entry_dialog::Kind::Rename, dn, false)
+            }
+            sidebar_view::Action::Duplicate(dn) => {
+                self.open_entry_dialog(entry_dialog::Kind::Copy, dn, false)
+            }
+            sidebar_view::Action::CopySubtree(dn) => {
+                self.open_entry_dialog(entry_dialog::Kind::Copy, dn, true)
             }
             sidebar_view::Action::ImportLdif => {
                 self.ldif_modal_open = true;
@@ -1819,6 +2072,7 @@ impl Workspace {
                         .unwrap_or_else(|| icons::node_icon(&[], &id));
                     self.sidebar.remember(&id, icon);
                     self.entry_inspector.cancel_edit();
+                    self.show_search_results_in_main = false;
                     self.send(Request::Read(id));
                     self.tab = 0;
                 }
@@ -1832,14 +2086,13 @@ impl Workspace {
                     self.load_children(dn);
                 }
             }
-            sidebar_view::Action::RunSearch => {
-                if sidebar_view::validate_filter(&self.filter).is_err() {
-                    self.fail("Fix the LDAP filter before searching".into());
-                } else {
+            sidebar_view::Action::RunSearch => match sidebar_view::validate_filter(&self.filter) {
+                Ok(()) => {
                     self.tab = 0;
                     self.run_search();
                 }
-            }
+                Err(err) => self.fail(err.log_detail),
+            },
             sidebar_view::Action::LoadMoreSearch => self.more(Key::Search, None),
             sidebar_view::Action::FocusFilter => {}
         }
@@ -2021,10 +2274,29 @@ impl Workspace {
     }
     fn apply_entry_action(&mut self, ctx: &egui::Context, action: entry_view::Action) {
         match action {
+            entry_view::Action::NewEntry => self.open_entry_dialog(
+                entry_dialog::Kind::New,
+                self.selected
+                    .as_ref()
+                    .map(|e| e.dn.clone())
+                    .unwrap_or_else(|| self.base.clone()),
+                false,
+            ),
+            entry_view::Action::Rename => {
+                if let Some(entry) = &self.selected {
+                    self.open_entry_dialog(entry_dialog::Kind::Rename, entry.dn.clone(), false);
+                }
+            }
+            entry_view::Action::Duplicate => {
+                if let Some(entry) = &self.selected {
+                    self.open_entry_dialog(entry_dialog::Kind::Copy, entry.dn.clone(), false);
+                }
+            }
             entry_view::Action::Reload => {
                 if let Some(entry) = self.selected.clone() {
                     self.pending.clear();
                     self.expected = None;
+                    self.expected_entries.clear();
                     self.preview = false;
                     self.discard_draft_armed = false;
                     self.entry_inspector.cancel_edit();
@@ -2048,6 +2320,7 @@ impl Workspace {
                     } else {
                         self.pending = vec![Change::Delete(entry.dn.clone())];
                         self.expected = Some(entry);
+                        self.expected_entries.clear();
                         self.preview = false;
                         self.draft_drawer_open = true;
                         self.destructive_confirmed = false;
@@ -2064,6 +2337,9 @@ impl Workspace {
                 self.sidebar.remember(&dn, icons::node_icon(&[], &dn));
                 self.entry_inspector.cancel_edit();
                 self.send(Request::Read(dn));
+            }
+            entry_view::Action::OpenConnection => {
+                self.connection_popover_open = true;
             }
             entry_view::Action::Fail(message) => self.fail(message),
         }
@@ -2094,6 +2370,376 @@ impl Workspace {
                 self.fail(message);
                 false
             }
+        }
+    }
+    fn search_results_main(&mut self, ui: &mut egui::Ui) {
+        const ROW_H: f32 = 26.0;
+        const CELL_PAD: f32 = 8.0;
+
+        let palette = theme::colors(ui);
+        let rows: Vec<Entry> = self
+            .pages
+            .entries(&Key::Search)
+            .into_iter()
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let columns = self.cached_search_columns(&rows);
+        let cached = self.pages.get(&Key::Search);
+        let has_more = cached.is_some_and(|q| q.next.is_some());
+        let warning = cached.and_then(|q| q.warning.clone());
+        let summary = cached.map(|q| {
+            let mode_label = match q.mode {
+                Mode::Forward => "Forward",
+                Mode::Vlv => "VLV",
+                Mode::Limited => "Server-limited",
+            };
+            format!(
+                "{} · {} rows{}{}",
+                mode_label,
+                rows.len(),
+                q.total
+                    .map(|n| format!(" · server VLV {n}"))
+                    .unwrap_or_default(),
+                if q.next.is_none() && q.warning.is_none() {
+                    " · all loaded"
+                } else {
+                    ""
+                }
+            )
+        });
+
+        let mut load_more = false;
+        let mut export_csv = false;
+        let mut open_batch = false;
+        let mut inspect_selected = false;
+        egui::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.heading("Search results");
+                    if let Some(summary) = &summary {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(summary).color(palette.muted))
+                                .truncate(),
+                        );
+                    }
+                });
+            },
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if has_more
+                        && ui
+                            .add_enabled(!self.busy, egui::Button::new("Load more…"))
+                            .clicked()
+                    {
+                        load_more = true;
+                    }
+                    if ui
+                        .add_enabled(!rows.is_empty(), egui::Button::new("Export CSV…"))
+                        .clicked()
+                    {
+                        export_csv = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.connected && !self.busy && !rows.is_empty(),
+                            egui::Button::new("Batch Modify / Delete…"),
+                        )
+                        .clicked()
+                    {
+                        open_batch = true;
+                    }
+                    if let Some(selected) = &self.selected
+                        && ui
+                            .add_enabled(!self.busy, egui::Button::new("Inspect selected"))
+                            .on_hover_text(&selected.dn)
+                            .clicked()
+                    {
+                        inspect_selected = true;
+                    }
+                });
+            },
+        );
+        if load_more {
+            self.more(Key::Search, None);
+        }
+        if export_csv {
+            self.export_cached_csv();
+        }
+        if open_batch {
+            self.open_batch_modal();
+        }
+        if inspect_selected {
+            self.show_search_results_in_main = false;
+        }
+        if let Some(warning) = warning {
+            theme::note(ui, "Results incomplete", &warning, true);
+        }
+        ui.separator();
+
+        if rows.is_empty() {
+            ui.label(egui::RichText::new("No entries matched this search.").color(palette.muted));
+            return;
+        }
+
+        // Keyboard nav for the main results table (replaces dead sidebar list keys).
+        if !self.busy
+            && !sidebar_view::list_keys_blocked(
+                ui.ctx().egui_wants_keyboard_input(),
+                self.any_overlay_open(),
+            )
+        {
+            let selected_idx = self
+                .selected
+                .as_ref()
+                .and_then(|s| rows.iter().position(|e| e.dn == s.dn));
+            let key = ui.input_mut(|i| {
+                [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::Enter]
+                    .into_iter()
+                    .find(|key| i.consume_key(egui::Modifiers::NONE, *key))
+            });
+            match key {
+                Some(egui::Key::ArrowDown) => {
+                    let next = sidebar_view::neighbor_index(selected_idx, rows.len(), 1);
+                    self.selected = Some(rows[next].clone());
+                }
+                Some(egui::Key::ArrowUp) => {
+                    let next = sidebar_view::neighbor_index(selected_idx, rows.len(), -1);
+                    self.selected = Some(rows[next].clone());
+                }
+                Some(egui::Key::Enter) => {
+                    if let Some(entry) = self.selected.as_ref() {
+                        let dn = entry.dn.clone();
+                        self.show_search_results_in_main = false;
+                        self.entry_inspector.cancel_edit();
+                        self.send(Request::Read(dn));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut select_dn: Option<String> = None;
+        let mut inspect_dn: Option<String> = None;
+        let mut bookmark_dn: Option<String> = None;
+        let mut rename_dn: Option<String> = None;
+        let mut duplicate_dn: Option<String> = None;
+        let mut copy_text: Option<String> = None;
+
+        let avail_w = ui.available_width().max(320.0);
+        let widths = search_column_widths(avail_w, &columns);
+        let total_width: f32 = widths.iter().sum();
+
+        egui::ScrollArea::horizontal()
+            .id_salt("main-search-results-h")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Sticky header (outside vertical scroll).
+                let header_width = total_width.max(ui.available_width());
+                let (header_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(header_width, ROW_H), egui::Sense::hover());
+                ui.painter().rect_filled(header_rect, 0.0, palette.surface);
+                let font_id = egui::TextStyle::Body.resolve(ui.style());
+                let mut x = header_rect.left();
+                for (col, &w) in columns.iter().zip(widths.iter()) {
+                    let cell = egui::Rect::from_min_size(
+                        egui::pos2(x, header_rect.top()),
+                        egui::vec2(w, ROW_H),
+                    );
+                    let max_w = (w - 2.0 * CELL_PAD).max(8.0);
+                    let mut job = egui::text::LayoutJob::simple_singleline(
+                        col.clone(),
+                        font_id.clone(),
+                        palette.muted,
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+                    let galley = ui.fonts_mut(|f| f.layout_job(job));
+                    let text_pos = egui::pos2(
+                        cell.left() + CELL_PAD,
+                        cell.center().y - galley.size().y * 0.5,
+                    );
+                    ui.painter()
+                        .with_clip_rect(cell)
+                        .galley(text_pos, galley, palette.muted);
+                    x += w;
+                }
+                ui.painter().hline(
+                    header_rect.x_range(),
+                    header_rect.bottom() - 0.5,
+                    egui::Stroke::new(1.0, palette.border),
+                );
+
+                egui::ScrollArea::vertical()
+                    .id_salt("main-search-results-v")
+                    .auto_shrink([false, false])
+                    .show_rows(ui, ROW_H, rows.len(), |ui, visible| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for row_idx in visible {
+                            let entry = &rows[row_idx];
+                            let is_selected =
+                                self.selected.as_ref().is_some_and(|s| s.dn == entry.dn);
+                            let row_width = total_width.max(ui.available_width());
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(row_width, ROW_H),
+                                egui::Sense::click(),
+                            );
+                            let hovered = row_resp.hovered() || ui.rect_contains_pointer(row_rect);
+                            let fill = if is_selected {
+                                palette.selection
+                            } else if hovered {
+                                palette.selection.gamma_multiply(0.45)
+                            } else if row_idx % 2 == 1 {
+                                palette.surface
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            ui.painter().rect_filled(row_rect, 0.0, fill);
+
+                            let pointer = row_resp
+                                .interact_pointer_pos()
+                                .or_else(|| row_resp.hover_pos());
+                            let mut hover_col = 0usize;
+                            if let Some(pos) = pointer {
+                                let mut cx = row_rect.left();
+                                for (cidx, &w) in widths.iter().enumerate() {
+                                    if pos.x >= cx && pos.x < cx + w {
+                                        hover_col = cidx;
+                                        break;
+                                    }
+                                    cx += w;
+                                }
+                            }
+                            let cell_value = columns
+                                .get(hover_col)
+                                .map(|col| crate::export::display_cell(entry, col))
+                                .unwrap_or_default();
+
+                            let mut tooltip: Option<String> = None;
+                            let mut cx = row_rect.left();
+                            for (col, &w) in columns.iter().zip(widths.iter()) {
+                                let cell = egui::Rect::from_min_size(
+                                    egui::pos2(cx, row_rect.top()),
+                                    egui::vec2(w, ROW_H),
+                                );
+                                let text = crate::export::display_cell(entry, col);
+                                let max_w = (w - 2.0 * CELL_PAD).max(8.0);
+                                let mut job = egui::text::LayoutJob::simple_singleline(
+                                    text.clone(),
+                                    font_id.clone(),
+                                    palette.text,
+                                );
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
+                                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                let elided = galley.elided;
+                                let text_pos = egui::pos2(
+                                    cell.left() + CELL_PAD,
+                                    cell.center().y - galley.size().y * 0.5,
+                                );
+                                ui.painter().with_clip_rect(cell).galley(
+                                    text_pos,
+                                    galley,
+                                    palette.text,
+                                );
+                                if tooltip.is_none()
+                                    && !text.is_empty()
+                                    && elided
+                                    && pointer.is_some_and(|pos| cell.contains(pos))
+                                {
+                                    tooltip = Some(text);
+                                }
+                                cx += w;
+                            }
+                            if let Some(text) = tooltip {
+                                row_resp.clone().on_hover_text(text);
+                            }
+
+                            row_resp.context_menu(|ui| {
+                                if ui
+                                    .add_enabled(!self.busy, egui::Button::new("Inspect entry"))
+                                    .clicked()
+                                {
+                                    inspect_dn = Some(entry.dn.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Copy DN").clicked() {
+                                    copy_text = Some(entry.dn.clone());
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !cell_value.is_empty(),
+                                        egui::Button::new("Copy cell value"),
+                                    )
+                                    .clicked()
+                                {
+                                    copy_text = Some(cell_value.clone());
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(!self.busy, egui::Button::new("Bookmark DN"))
+                                    .clicked()
+                                {
+                                    bookmark_dn = Some(entry.dn.clone());
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .add_enabled(
+                                        self.connected && !self.busy,
+                                        egui::Button::new("Rename / Move…"),
+                                    )
+                                    .clicked()
+                                {
+                                    rename_dn = Some(entry.dn.clone());
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.connected && !self.busy,
+                                        egui::Button::new("Duplicate…"),
+                                    )
+                                    .clicked()
+                                {
+                                    duplicate_dn = Some(entry.dn.clone());
+                                    ui.close();
+                                }
+                            });
+
+                            if !self.busy {
+                                if row_resp.double_clicked() {
+                                    inspect_dn = Some(entry.dn.clone());
+                                } else if row_resp.clicked() {
+                                    select_dn = Some(entry.dn.clone());
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if let Some(text) = copy_text {
+            ui.ctx().copy_text(text);
+        }
+        if let Some(dn) = bookmark_dn {
+            self.add_bookmark(dn);
+        }
+        if let Some(dn) = rename_dn {
+            self.open_entry_dialog(entry_dialog::Kind::Rename, dn, false);
+        }
+        if let Some(dn) = duplicate_dn {
+            self.open_entry_dialog(entry_dialog::Kind::Copy, dn, false);
+        }
+        if let Some(dn) = select_dn
+            && let Some(entry) = rows.iter().find(|e| e.dn == dn)
+        {
+            let icon = icons::node_icon(&entry.values("objectClass"), &entry.dn);
+            self.sidebar.remember(&dn, icon);
+            self.selected = Some(entry.clone());
+        }
+        if let Some(dn) = inspect_dn {
+            self.show_search_results_in_main = false;
+            self.entry_inspector.cancel_edit();
+            self.send(Request::Read(dn));
         }
     }
     fn run_search(&mut self) {
@@ -2130,10 +2776,15 @@ impl Workspace {
             );
             return;
         }
+        let trimmed_filter = self.filter.trim();
         let query = Query {
-            base: self.base.clone(),
+            base: self.base.trim().to_string(),
             scope: self.scope as u8,
-            filter: self.filter.clone(),
+            filter: if trimmed_filter.is_empty() {
+                "(objectClass=*)".into()
+            } else {
+                trimmed_filter.to_string()
+            },
             attrs: self
                 .attrs
                 .split(',')
@@ -2143,7 +2794,13 @@ impl Workspace {
                 .collect(),
             sort: self.sort.clone(),
             ordering_rule: self.ordering_rule.clone(),
+            policy: self.profile.request_policy,
         };
+        let mut query = query;
+        if query.attrs.is_empty() {
+            query.attrs.push("cn".into());
+        }
+        self.show_search_results_in_main = true;
         self.page_request(Key::Search, query, self.page_size, None, None, true);
     }
     #[cfg(test)]
@@ -2411,29 +3068,79 @@ impl Workspace {
         {
             self.send(Request::Schema(self.base.clone()));
         }
-        field(ui, "Find definition", &mut self.schema_filter);
-        let needle = self.schema_filter.to_ascii_lowercase();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for e in &self.schema {
-                for (kind, values) in &e.attrs {
-                    ui.collapsing(kind, |ui| {
-                        for v in values {
-                            let text = String::from_utf8_lossy(v);
-                            if text.to_ascii_lowercase().contains(&needle) {
-                                ui.label(text);
-                                ui.separator();
-                            }
+        ui.horizontal(|ui| {
+            for (label, ldif) in [("Export .schema…", false), ("Export schema LDIF…", true)] {
+                if ui
+                    .add_enabled(!self.schema.is_empty(), egui::Button::new(label))
+                    .clicked()
+                {
+                    let definitions = self
+                        .schema
+                        .iter()
+                        .map(crate::schema_export::collect_defs)
+                        .collect::<Result<Vec<_>, _>>();
+                    match definitions {
+                        Ok(definitions) => {
+                            let definitions = definitions.into_iter().flatten().collect::<Vec<_>>();
+                            let object_count = definitions.len();
+                            let (text, format_label, suggested_name) = if ldif {
+                                (
+                                    crate::schema_export::export_schema_ldif(
+                                        &definitions,
+                                        &self.schema[0].dn,
+                                    ),
+                                    "Schema LDIF",
+                                    "dirlark-schema.ldif",
+                                )
+                            } else {
+                                (
+                                    crate::schema_export::export_openldap_schema(&definitions),
+                                    "OpenLDAP schema",
+                                    "dirlark-schema.schema",
+                                )
+                            };
+                            let bytes = text.len();
+                            self.schema_modal_open = false;
+                            self.export_dialog = Some(saved_items::ExportDialog::new(
+                                text,
+                                format_label,
+                                suggested_name,
+                                format!(
+                                    "{format_label} · {object_count} definition(s) · {bytes} byte(s)"
+                                ),
+                            ));
                         }
-                    });
+                        Err(message) => self.fail(message),
+                    }
                 }
             }
         });
+        field(ui, "Find definition", &mut self.schema_filter);
+        schema_modal::structured(ui, &self.parsed_schema, &self.schema_filter);
     }
+
     fn stage_import(&mut self) {
+        self.destructive_confirmed = false;
+        if !self.pending.is_empty() {
+            self.warn("Apply or discard the current draft before importing".into());
+            return;
+        }
         match ldif::parse(&self.transfer) {
-            Ok(changes) if !changes.is_empty() && changes.len() <= 250 => {
+            Ok(changes) if !changes.is_empty() && changes.len() <= ldif::MAX_RECORDS => {
+                if changes.iter().any(|c| matches!(c, Change::ModDn { .. })) {
+                    let cancelled = Arc::new(AtomicBool::new(false));
+                    self.send(Request::PrepareChanges {
+                        changes,
+                        cancelled: cancelled.clone(),
+                    });
+                    if self.busy {
+                        self.draft_read_cancel = Some(cancelled);
+                    }
+                    return;
+                }
                 self.pending = changes;
                 self.expected = None;
+                self.expected_entries.clear();
                 self.preview = true;
                 self.destructive_confirmed = false;
             }
@@ -2504,8 +3211,9 @@ impl Workspace {
             Err(_) => self.fail("Cannot read LDIF file (UTF-8, maximum 16 MiB)".into()),
         }
     }
+    /// Direct path write used by unit tests; the LDIF modal routes through [`Self::open_transfer_export_dialog`].
+    #[cfg(test)]
     fn save_ldif_file(&mut self) {
-        use std::io::Write;
         let path = match crate::model::expand_local_path(&self.file) {
             Ok(path) => path,
             Err(message) => {
@@ -2513,42 +3221,15 @@ impl Workspace {
                 return;
             }
         };
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options
-            .open(&path)
-            .and_then(|mut f| f.write_all(self.transfer.as_bytes()))
-        {
+        match saved_items::write_export(&path, &self.transfer) {
             Ok(()) => self.note("LDIF saved to new file".into()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                self.fail(
-                    "Cannot create file: file already exists (existing files are never overwritten)"
-                        .into(),
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.fail(
-                    "Cannot create file: parent folder does not exist; check the file path".into(),
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                self.fail("Cannot create file: permission denied (folder is not writable)".into());
-            }
-            Err(_) => self.fail(
-                "Cannot create file; enter a full file path in a writable folder (existing files are never overwritten)"
-                    .into(),
-            ),
+            Err(message) => self.fail(message),
         }
     }
     fn transfer_view(&mut self, ui: &mut egui::Ui) {
-        ui.heading("LDIF transfer");
+        ui.heading("LDIF / DSML transfer");
         ui.label("Search export includes only currently cached rows; unfetched or evicted pages are excluded.");
-        ui.label("Paste content/add, modify, or delete records. Preview performs no LDAP writes.");
+        ui.label("Paste LDIF or DSML v2 batchRequest content. Preview performs no LDAP writes.");
         let mut include = self.include_credentials;
         ui.checkbox(
             &mut include,
@@ -2560,26 +3241,27 @@ impl Workspace {
             theme::note(
                 ui,
                 "Sensitive export enabled",
-                "Exported LDIF can include password hashes and directory key material. Keep it private. The attribute inspector and write preview still hide these values.",
+                "Exported LDIF/DSML can include password hashes and directory key material. Keep it private. The attribute inspector and write preview still hide these values.",
                 true,
             );
         }
         field_with_hint(
             ui,
-            "Local LDIF file path",
+            "Local LDIF/DSML file path",
             "Full path or ~/… (for example ~/Downloads/export.ldif)",
             &mut self.file,
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Load file").clicked() {
                 self.load_ldif_file();
             }
-            if ui.button("Export selected entry into draft").clicked()
+            if ui.button("Export selected entry (LDIF)").clicked()
                 && let Some(e) = &self.selected
             {
                 self.transfer = self.export_entries(std::slice::from_ref(e));
+                self.ldif_diagnostics.clear();
             }
-            if ui.button("Export cached search rows into draft").clicked() {
+            if ui.button("Export cached search rows (LDIF)").clicked() {
                 self.transfer = self.export_entries(
                     &self
                         .pages
@@ -2588,6 +3270,13 @@ impl Workspace {
                         .map(|(_, e)| e.clone())
                         .collect::<Vec<_>>(),
                 );
+                self.ldif_diagnostics.clear();
+            }
+            if ui.button("Export selected entry (DSML)").clicked() {
+                self.export_selected_dsml();
+            }
+            if ui.button("Export cached search rows (DSML)").clicked() {
+                self.export_search_dsml();
             }
         });
         ui.add(
@@ -2596,14 +3285,232 @@ impl Workspace {
                 .desired_rows(16)
                 .desired_width(f32::INFINITY),
         );
-        ui.horizontal(|ui| {
-            if ui.button("Save draft as new file").clicked() {
-                self.save_ldif_file();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Validate LDIF").clicked() {
+                self.validate_transfer_ldif();
             }
-            if ui.button("Preview import").clicked() {
+            if ui.button("Format LDIF").clicked() {
+                self.format_transfer_ldif();
+            }
+            if ui.button("Import DSML to preview").clicked() {
+                self.stage_dsml_import();
+            }
+            if ui.button("Save draft as new file").clicked() {
+                self.open_transfer_export_dialog();
+            }
+            if ui.button("Preview import (LDIF)").clicked() {
                 self.stage_import();
             }
         });
+        if !self.ldif_diagnostics.is_empty() {
+            ui.separator();
+            ui.label(egui::RichText::new("Validation report").strong());
+            egui::ScrollArea::vertical()
+                .id_salt("ldif-diagnostics")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for d in &self.ldif_diagnostics {
+                        let severity = match d.severity {
+                            crate::ldif_validate::Severity::Error => "error",
+                            crate::ldif_validate::Severity::Warning => "warning",
+                            crate::ldif_validate::Severity::Info => "info",
+                        };
+                        let where_ = match (&d.record_index, &d.dn) {
+                            (Some(i), Some(dn)) => format!("record {i} · {dn}"),
+                            (Some(i), None) => format!("record {i}"),
+                            (None, Some(dn)) => dn.clone(),
+                            (None, None) => String::new(),
+                        };
+                        let line = if where_.is_empty() {
+                            format!("[{severity}] {}", d.message)
+                        } else {
+                            format!("[{severity}] {where_}: {}", d.message)
+                        };
+                        match d.severity {
+                            crate::ldif_validate::Severity::Error => {
+                                ui.colored_label(theme::colors(ui).error, line);
+                            }
+                            crate::ldif_validate::Severity::Warning => {
+                                ui.colored_label(theme::colors(ui).warning, line);
+                            }
+                            crate::ldif_validate::Severity::Info => {
+                                ui.label(line);
+                            }
+                        }
+                    }
+                });
+        }
+    }
+
+    fn validate_transfer_ldif(&mut self) {
+        let report = crate::ldif_validate::validate(&self.transfer);
+        let ok = report.ok();
+        let count = report.diagnostics.len();
+        self.ldif_diagnostics = report.diagnostics;
+        if ok {
+            self.note(format!("LDIF validation passed ({count} diagnostic(s))"));
+        } else {
+            self.warn(format!(
+                "LDIF validation found errors ({count} diagnostic(s))"
+            ));
+        }
+    }
+
+    fn format_transfer_ldif(&mut self) {
+        let report = crate::ldif_validate::validate(&self.transfer);
+        match report.changes {
+            Some(changes) if !changes.is_empty() => {
+                self.transfer =
+                    crate::ldif_validate::format_ldif(&changes, self.include_credentials);
+                self.ldif_diagnostics = report.diagnostics;
+                self.note("LDIF formatted (credentials masked unless export is enabled)".into());
+            }
+            Some(_) => {
+                self.ldif_diagnostics = report.diagnostics;
+                self.fail("Nothing to format; paste LDIF change records first".into());
+            }
+            None => {
+                self.ldif_diagnostics = report.diagnostics;
+                self.fail("Cannot format invalid LDIF; fix validation errors first".into());
+            }
+        }
+    }
+
+    fn stage_dsml_import(&mut self) {
+        self.destructive_confirmed = false;
+        if !self.pending.is_empty() {
+            self.warn("Apply or discard the current draft before importing".into());
+            return;
+        }
+        match crate::dsml::parse_batch_request(&self.transfer) {
+            Ok(requests) => match crate::dsml::to_ldif_changes(&requests) {
+                Ok(changes) if !changes.is_empty() && changes.len() <= ldif::MAX_RECORDS => {
+                    if changes.iter().any(|c| matches!(c, Change::ModDn { .. })) {
+                        let cancelled = Arc::new(AtomicBool::new(false));
+                        self.send(Request::PrepareChanges {
+                            changes,
+                            cancelled: cancelled.clone(),
+                        });
+                        if self.busy {
+                            self.draft_read_cancel = Some(cancelled);
+                        }
+                        return;
+                    }
+                    self.pending = changes;
+                    self.expected = None;
+                    self.expected_entries.clear();
+                    self.preview = true;
+                    self.destructive_confirmed = false;
+                    self.ldif_diagnostics.clear();
+                    self.note("DSML import staged for preview".into());
+                }
+                Ok(_) => self.fail(
+                    "DSML import requires 1 to 250 convertible records; split larger imports"
+                        .into(),
+                ),
+                Err(e) => self.fail(e),
+            },
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn export_selected_dsml(&mut self) {
+        let Some(entry) = &self.selected else {
+            self.warn("Select an entry before exporting DSML".into());
+            return;
+        };
+        match crate::dsml::export_search_entries(
+            std::slice::from_ref(entry),
+            self.include_credentials,
+        ) {
+            Ok(xml) => {
+                self.transfer = xml;
+                self.ldif_diagnostics.clear();
+                self.note("Exported selected entry as DSML searchResponse".into());
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn export_search_dsml(&mut self) {
+        let entries: Vec<_> = self
+            .pages
+            .entries(&Key::Search)
+            .into_iter()
+            .map(|(_, e)| e.clone())
+            .collect();
+        if entries.is_empty() {
+            self.warn("No cached search rows to export".into());
+            return;
+        }
+        match crate::dsml::export_search_entries(&entries, self.include_credentials) {
+            Ok(xml) => {
+                self.transfer = xml;
+                self.ldif_diagnostics.clear();
+                self.note(format!(
+                    "Exported {} cached search row(s) as DSML",
+                    entries.len()
+                ));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+    fn open_entry_dialog(&mut self, kind: entry_dialog::Kind, dn: String, subtree: bool) {
+        if !self.connected || self.busy || !self.pending.is_empty() {
+            self.warn(
+                "Connect and apply or discard the existing draft before starting an entry action"
+                    .into(),
+            );
+            return;
+        }
+        if kind == entry_dialog::Kind::New {
+            self.entry_dialog = Some(entry_dialog::Dialog::new(dn, &self.schema));
+        } else if let Some(entry) = self.selected.as_ref().filter(|e| e.dn == dn) {
+            match entry_dialog::Dialog::existing(kind, entry.clone(), subtree, &self.schema) {
+                Ok(dialog) => self.entry_dialog = Some(dialog),
+                Err(error) => self.fail(error),
+            }
+        } else {
+            self.send(Request::Read(dn.clone()));
+            if self.busy {
+                self.pending_entry_action = Some((kind, dn, subtree));
+            }
+        }
+    }
+    fn entry_lifecycle_window(&mut self, ctx: &egui::Context) {
+        let action = self
+            .entry_dialog
+            .as_mut()
+            .and_then(|d| d.show(ctx, self.busy));
+        match action {
+            Some(entry_dialog::Action::Close) => self.entry_dialog = None,
+            Some(entry_dialog::Action::LoadSchema) => self.send(Request::Schema(self.base.clone())),
+            Some(entry_dialog::Action::Stage(changes, expected)) => {
+                if !self.pending.is_empty() {
+                    self.warn("Apply or discard the current draft first".into());
+                    return;
+                }
+                self.pending = changes;
+                self.expected = expected;
+                self.expected_entries.clear();
+                self.preview = true;
+                self.destructive_confirmed = false;
+                self.entry_dialog = None;
+            }
+            Some(entry_dialog::Action::CopySubtree { source, target }) => {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                self.send(Request::CopySubtree {
+                    source,
+                    target,
+                    cancelled: cancelled.clone(),
+                });
+                if self.busy {
+                    self.draft_read_cancel = Some(cancelled);
+                    self.entry_dialog = None;
+                }
+            }
+            None => {}
+        }
     }
     fn preview_window(&mut self, ctx: &egui::Context) {
         if !self.preview {
@@ -2632,27 +3539,46 @@ impl Workspace {
                                 ui.colored_label(theme::colors(ui).error, "DELETE entry");
                                 ui.add(egui::Label::new(egui::RichText::new(dn).monospace()).wrap());
                             }
+                            Change::ModDn { dn, new_rdn, delete_old_rdn, new_superior, .. } => {
+                                ui.strong("RENAME / MOVE entry");
+                                ui.label(format!("Before: {dn}"));
+                                match crate::dn::renamed(dn, new_rdn, new_superior.as_deref()) {
+                                    Ok(target) => { ui.label(format!("After: {target}")); }
+                                    Err(error) => { ui.colored_label(theme::colors(ui).error, error); }
+                                }
+                                ui.label(format!("Delete old RDN value: {delete_old_rdn}"));
+                                ui.small("Server-side rename/move may include descendants.");
+                            }
                             Change::Modify { dn, changes } => {
                                 ui.strong("MODIFY entry");
                                 ui.add(egui::Label::new(egui::RichText::new(dn).monospace()).wrap());
+                                let before_entry = self.expected.as_ref().filter(|e| e.dn.eq_ignore_ascii_case(dn)).or_else(|| {
+                                    self.expected_entries.iter().find(|e| e.dn.eq_ignore_ascii_case(dn))
+                                });
                                 for change in changes {
                                     let (operation, name, values) = match change {
                                         AttributeChange::Add(a, v) => ("Add", a, v),
                                         AttributeChange::Replace(a, v) => ("Replace", a, v),
-                                        AttributeChange::Delete(a, v) => ("Delete", a, v),
+                                        AttributeChange::Delete(a, v) => ("Delete values (empty means entire attribute)", a, v),
                                     };
                                     ui.label(egui::RichText::new(format!("{operation} {name}")).strong());
-                                    let before = self.expected.as_ref().and_then(|e| {
+                                    let before = before_entry.and_then(|e| {
                                         e.attrs.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, v)| v)
                                     });
                                     ui.columns(2, |columns| {
-                                        columns[0].small(format!("Before · {} values", before.map_or(0, Vec::len)));
-                                        if let Some(before) = before {
-                                            for value in before {
-                                                columns[0].add(egui::Label::new(egui::RichText::new(attribute_display(name, value)).monospace()).wrap());
+                                        if before_entry.is_none() && !self.expected_entries.is_empty() {
+                                            columns[0].small("Before · snapshot unavailable for this DN");
+                                        } else if before_entry.is_none() && self.expected.is_none() {
+                                            columns[0].small("Before · no baseline snapshot");
+                                        } else {
+                                            columns[0].small(format!("Before · {} values", before.map_or(0, Vec::len)));
+                                            if let Some(before) = before {
+                                                for value in before {
+                                                    columns[0].add(egui::Label::new(egui::RichText::new(attribute_display(name, value)).monospace()).wrap());
+                                                }
                                             }
                                         }
-                                        columns[1].small(format!("After input · {} values", values.len()));
+                                        columns[1].small(format!("Values to {} · {} values", operation, values.len()));
                                         for value in values {
                                             columns[1].add(egui::Label::new(egui::RichText::new(attribute_display(name, value)).monospace()).wrap());
                                         }
@@ -2664,19 +3590,48 @@ impl Workspace {
                         ui.separator();
                     }
                 });
-            let deletes = self.pending.iter().filter(|c| matches!(c, Change::Delete(_))).count();
+            let deletes = self.pending.iter().filter(|c| matches!(c, Change::Delete(_) | Change::ModDn { .. })).count();
+            let tree_delete_pending = self.profile.request_policy.tree_delete
+                && self.pending.iter().any(|c| matches!(c, Change::Delete(_)));
             if deletes > 0 {
-                theme::note(ui, "Deletion cannot be undone here", "Confirm the exact target before applying. This action is sent to the directory server.", true);
-                ui.checkbox(&mut self.destructive_confirmed, format!("I explicitly confirm deleting {deletes} entries"));
+                if tree_delete_pending {
+                    theme::note(
+                        ui,
+                        "TreeDelete is enabled for this connection",
+                        "Each Delete may remove the target entry and its entire subtree. Confirm the exact DN before applying.",
+                        true,
+                    );
+                    ui.checkbox(
+                        &mut self.destructive_confirmed,
+                        format!(
+                            "I explicitly confirm {deletes} delete / rename operations (TreeDelete may remove subtrees)"
+                        ),
+                    );
+                } else {
+                    theme::note(ui, "Delete / rename affects directory entries", "Confirm the exact target before applying. This action is sent to the directory server.", true);
+                    ui.checkbox(&mut self.destructive_confirmed, format!("I explicitly confirm {deletes} delete / rename operations"));
+                }
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
+                if ui.button("Copy changes as LDIF").clicked() {
+                    match ldif::format_changes(&self.pending) {
+                        Ok(text) => ctx.copy_text(text),
+                        Err(error) => self.fail(error),
+                    }
+                }
                 if theme::primary(ui, "Apply reviewed writes", self.connected && !self.busy && !self.pending.is_empty() && (deletes == 0 || self.destructive_confirmed)).clicked() {
-                    self.send(Request::Apply { changes: self.pending.clone(), expected: self.expected.clone() });
+                    self.send(Request::Apply {
+                        changes: self.pending.clone(),
+                        expected: self.expected.clone(),
+                        expected_entries: self.expected_entries.clone(),
+                        policy: self.profile.request_policy,
+                    });
                 }
                 if ui.button("Discard preview").clicked() {
                     self.pending.clear();
                     self.expected = None;
+                    self.expected_entries.clear();
                     self.preview = false;
                     self.destructive_confirmed = false;
                 }
@@ -2813,6 +3768,115 @@ fn tree_rows(roots: &[String], cache: &PageCache) -> Vec<TreeRow> {
     }
     rows
 }
+/// Proportional column widths that fill `avail_w`, with a wider weight for `dn`.
+fn search_column_widths(avail_w: f32, columns: &[String]) -> Vec<f32> {
+    if columns.is_empty() {
+        return vec![avail_w.max(160.0)];
+    }
+    let weights: Vec<f32> = columns
+        .iter()
+        .map(|c| {
+            if c.eq_ignore_ascii_case("dn") {
+                1.75
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let sum: f32 = weights.iter().sum::<f32>().max(0.001);
+    let mut widths: Vec<f32> = weights.iter().map(|w| avail_w * w / sum).collect();
+    let mins: Vec<f32> = columns
+        .iter()
+        .map(|c| {
+            if c.eq_ignore_ascii_case("dn") {
+                200.0
+            } else {
+                96.0
+            }
+        })
+        .collect();
+    for (width, min) in widths.iter_mut().zip(mins.iter()) {
+        *width = (*width).max(*min);
+    }
+    let total: f32 = widths.iter().sum();
+    if total > avail_w && total > 0.0 {
+        let scale = avail_w / total;
+        for width in &mut widths {
+            *width *= scale;
+        }
+    }
+    widths
+}
+
+pub(super) fn policy_controls(ui: &mut egui::Ui, policy: &mut crate::controls::RequestPolicy) {
+    use crate::controls::{AliasDerefPolicy as Alias, ReferralPolicy as Referrals};
+    // Two aligned columns so each label stays glued to its ComboBox (no wrap orphan).
+    const COMBO_WIDTH: f32 = 128.0;
+    egui::Grid::new("policy-alias-referral")
+        .num_columns(2)
+        .spacing([20.0, 4.0])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Aliases");
+                egui::ComboBox::from_id_salt("alias-deref")
+                    .width(COMBO_WIDTH)
+                    .selected_text(policy.alias_deref.label())
+                    .show_ui(ui, |ui| {
+                        for (value, label) in [
+                            (Alias::Never, "Never"),
+                            (Alias::Searching, "InSearching"),
+                            (Alias::Finding, "FindingBase"),
+                            (Alias::Always, "Always"),
+                        ] {
+                            ui.selectable_value(&mut policy.alias_deref, value, label);
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Referrals");
+                egui::ComboBox::from_id_salt("referral-policy")
+                    .width(COMBO_WIDTH)
+                    .selected_text(policy.referral.label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut policy.referral, Referrals::Reject, "Reject");
+                        ui.selectable_value(
+                            &mut policy.referral,
+                            Referrals::Ignore,
+                            "Ignore (incomplete results)",
+                        );
+                    });
+            });
+            ui.end_row();
+        });
+}
+
+pub(super) fn admin_control_toggles(
+    ui: &mut egui::Ui,
+    policy: &mut crate::controls::RequestPolicy,
+) {
+    ui.label(
+        egui::RichText::new("LDAP request controls")
+            .small()
+            .color(theme::colors(ui).muted),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut policy.manage_dsa_it, "ManageDsaIT")
+            .on_hover_text("Treat referrals/aliases as ordinary entries (RFC 3296)");
+        ui.checkbox(&mut policy.subentries, "Subentries")
+            .on_hover_text("Return LDAP subentries instead of normal entries (RFC 3672)");
+        ui.checkbox(&mut policy.password_policy, "PasswordPolicy")
+            .on_hover_text(
+                "Attach password-policy request control on bind, add, and modify (not delete/moddn)",
+            );
+        ui.checkbox(&mut policy.permissive_modify, "PermissiveModify")
+            .on_hover_text("Ignore no-op add/delete of attribute values on modify only (AD)");
+        ui.checkbox(&mut policy.tree_delete, "TreeDelete")
+            .on_hover_text(
+                "Destructive: attach Tree Delete on Delete only — removes the entry and its entire subtree (AD)",
+            );
+    });
+}
+
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     field_response(ui, label, value);
 }
@@ -3039,7 +4103,7 @@ impl Workspace {
             }
         }
         if !overlay
-            && self.active_page.is_some()
+            && (self.active_page.is_some() || self.draft_read_cancel.is_some())
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.cancel_page();
@@ -3184,113 +4248,174 @@ impl Workspace {
             .frame(
                 egui::Frame::new()
                     .fill(palette.surface)
+                    .stroke(theme::panel_stroke(ui))
                     .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(egui::RichText::new("DIRLARK").size(21.0).strong());
-                    if ctx.content_rect().width() > 700.0 {
-                        ui.label(egui::RichText::new("Directory workbench").color(palette.muted));
-                    } else if ctx.content_rect().width() > 480.0 {
-                        ui.label(egui::RichText::new("Workbench").color(palette.muted));
-                    }
-                    let connection_label = if self.connected {
-                        if self.profile.tls_skip_hostname_verification {
-                            format!(
-                                "{}  {} · hostname check skipped",
-                                icons::Icon::Warning.glyph(),
-                                self.profile.name
-                            )
-                        } else {
-                            format!(
-                                "{}  {} · TLS verified",
-                                icons::Icon::TlsVerified.glyph(),
-                                self.profile.name
-                            )
-                        }
-                    } else {
-                        icons::Icon::Connect.text("Connect")
-                    };
-                    if ui
-                        .add(egui::Button::new(&connection_label))
-                        .on_hover_text("Connection and TLS settings")
-                        .clicked()
-                    {
-                        self.connection_popover_open = !self.connection_popover_open;
-                    }
-                    if ui
-                        .button(format!(
-                            "{}  {}",
-                            icons::Icon::Schema.text("Schema"),
-                            ctx.format_shortcut(&shortcuts::SCHEMA)
-                        ))
-                        .clicked()
-                    {
-                        self.schema_modal_open = true;
-                    }
-                    if ui
-                        .button(format!(
-                            "Search / command  {}",
-                            ctx.format_shortcut(&shortcuts::COMMAND_PALETTE)
-                        ))
-                        .clicked()
-                    {
-                        self.open_palette();
-                    }
-                    if ui
-                        .button(format!(
-                            "Draft · {}  {}",
-                            self.pending.len(),
-                            ctx.format_shortcut(&shortcuts::DRAFT)
-                        ))
-                        .clicked()
-                    {
-                        self.draft_drawer_open = !self.draft_drawer_open;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icons::button(ui, icons::Icon::Info, "About", true).clicked() {
-                            self.about_open = true;
-                        }
-                        self.updater_pill(ui);
-                        let previous = self.appearance;
-                        egui::ComboBox::from_id_salt("appearance")
-                            .width(88.0)
-                            .selected_text(match self.appearance {
-                                egui::ThemePreference::System => "System",
-                                egui::ThemePreference::Dark => "Dark",
-                                egui::ThemePreference::Light => "Light",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.appearance,
-                                    egui::ThemePreference::System,
-                                    "System",
+                self.connection_tab_bar(ui, &ctx);
+                // Non-overlapping two-zone heading: left primary chrome, right utilities.
+                // Sequential allocate_ui (not dual &mut closures) so updater_pill can borrow self.
+                let available = ui.available_width();
+                let right_budget = 300.0_f32.min(available * 0.42).max(200.0);
+                let left_width =
+                    (available - right_budget - ui.spacing().item_spacing.x).max(200.0);
+                let row_height = ui.spacing().interact_size.y.max(28.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_width, row_height),
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.label(egui::RichText::new("DIRLARK").size(21.0).strong());
+                            if ctx.content_rect().width() > 700.0 {
+                                ui.label(
+                                    egui::RichText::new("Directory workbench").color(palette.muted),
                                 );
-                                ui.selectable_value(
-                                    &mut self.appearance,
-                                    egui::ThemePreference::Dark,
-                                    "Dark",
-                                );
-                                ui.selectable_value(
-                                    &mut self.appearance,
-                                    egui::ThemePreference::Light,
-                                    "Light",
-                                );
-                            });
-                        if previous != self.appearance {
-                            ctx.set_theme(self.appearance);
-                            if let Some(path) = &self.path {
-                                let _ = crate::profiles::save_with_theme(
-                                    path,
-                                    &self.profiles,
-                                    theme_name(self.appearance).as_deref(),
-                                );
+                            } else if ctx.content_rect().width() > 480.0 {
+                                ui.label(egui::RichText::new("Workbench").color(palette.muted));
                             }
-                        }
-                        if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
-                            self.shortcuts_modal_open = true;
-                        }
-                    });
+                            let connection_label = if self.connected {
+                                if self.profile.tls_skip_hostname_verification {
+                                    format!(
+                                        "{}  {} · hostname check skipped",
+                                        icons::Icon::Warning.glyph(),
+                                        self.profile.name
+                                    )
+                                } else {
+                                    format!(
+                                        "{}  {} · TLS verified",
+                                        icons::Icon::TlsVerified.glyph(),
+                                        self.profile.name
+                                    )
+                                }
+                            } else {
+                                icons::Icon::Connect.text("Connect")
+                            };
+                            if ui
+                                .add(egui::Button::new(&connection_label))
+                                .on_hover_text("Connection and TLS settings")
+                                .clicked()
+                            {
+                                self.connection_popover_open = !self.connection_popover_open;
+                            }
+                            if ui
+                                .button(format!(
+                                    "Command  {}",
+                                    ctx.format_shortcut(&shortcuts::COMMAND_PALETTE)
+                                ))
+                                .clicked()
+                            {
+                                self.open_palette();
+                            }
+                            if ui
+                                .button(format!(
+                                    "Draft · {}  {}",
+                                    self.pending.len(),
+                                    ctx.format_shortcut(&shortcuts::DRAFT)
+                                ))
+                                .clicked()
+                            {
+                                self.draft_drawer_open = !self.draft_drawer_open;
+                            }
+                            ui.menu_button(icons::Icon::CaretDown.text("Tools"), |ui| {
+                                if ui
+                                    .button(format!(
+                                        "{}  {}",
+                                        icons::Icon::Schema.text("Schema"),
+                                        ctx.format_shortcut(&shortcuts::SCHEMA)
+                                    ))
+                                    .clicked()
+                                {
+                                    self.schema_modal_open = true;
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.connected && !self.busy,
+                                        egui::Button::new("Batch…"),
+                                    )
+                                    .on_hover_text("Batch modify / delete from Search Results")
+                                    .clicked()
+                                {
+                                    self.open_batch_modal();
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("Compare…")
+                                    .on_hover_text("Compare two entries (credentials masked)")
+                                    .clicked()
+                                {
+                                    self.open_diff_modal();
+                                    ui.close();
+                                }
+                            });
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_budget, row_height),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if icons::button(ui, icons::Icon::Info, "About", true).clicked() {
+                                self.about_open = true;
+                            }
+                            ui.menu_button(icons::Icon::CaretDown.text("Profiles"), |ui| {
+                                if ui
+                                    .button("Import profiles")
+                                    .on_hover_text("Paste profile JSON (ldaps only; no passwords)")
+                                    .clicked()
+                                {
+                                    self.open_profile_import();
+                                    ui.close();
+                                }
+                                if ui
+                                    .button("Export profiles")
+                                    .on_hover_text("Export connection profiles (no passwords)")
+                                    .clicked()
+                                {
+                                    self.open_profile_export();
+                                    ui.close();
+                                }
+                            });
+                            self.updater_pill(ui);
+                            let previous = self.appearance;
+                            egui::ComboBox::from_id_salt("appearance")
+                                .width(88.0)
+                                .selected_text(match self.appearance {
+                                    egui::ThemePreference::System => "System",
+                                    egui::ThemePreference::Dark => "Dark",
+                                    egui::ThemePreference::Light => "Light",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.appearance,
+                                        egui::ThemePreference::System,
+                                        "System",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.appearance,
+                                        egui::ThemePreference::Dark,
+                                        "Dark",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.appearance,
+                                        egui::ThemePreference::Light,
+                                        "Light",
+                                    );
+                                });
+                            if previous != self.appearance {
+                                ctx.set_theme(self.appearance);
+                                if let Some(path) = &self.path {
+                                    let _ = crate::profiles::save_with_theme(
+                                        path,
+                                        &self.profiles,
+                                        theme_name(self.appearance).as_deref(),
+                                    );
+                                }
+                            }
+                            if ui.button("?").on_hover_text("Keyboard shortcuts").clicked() {
+                                self.shortcuts_modal_open = true;
+                            }
+                        },
+                    );
                 });
             });
         egui::Panel::bottom("status")
@@ -3314,13 +4439,18 @@ impl Workspace {
                     let color = severity.color(ui);
                     ui.label(egui::RichText::new(&status_text).color(color))
                         .on_hover_text(&self.status);
-                    ui.small(format!("{} entries", self.logs.len()));
+                    let (active_log_label, active_log_count) = match self.audit_tab {
+                        1 => ("Search log", self.audit.searches().count()),
+                        2 => ("Modification log", self.audit.modifications().count()),
+                        _ => ("Operation log", self.logs.len()),
+                    };
+                    ui.small(format!("{active_log_count} entries"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .selectable_label(
                                 self.operation_log_open,
                                 format!(
-                                    "Operation log  {}",
+                                    "{active_log_label}  {}",
                                     ctx.format_shortcut(&shortcuts::OPERATION_LOG)
                                 ),
                             )
@@ -3328,24 +4458,31 @@ impl Workspace {
                         {
                             self.operation_log_open = !self.operation_log_open;
                         }
-                        if icons::button(ui, icons::Icon::Copy, "Copy", !self.logs.is_empty())
+                        if icons::button(ui, icons::Icon::Copy, "Copy", active_log_count > 0)
                             .clicked()
                         {
-                            let joined: Vec<String> = self
-                                .logs
-                                .iter()
-                                .map(|entry| {
-                                    format!(
-                                        "{} {}{}",
-                                        entry.time,
-                                        entry.severity.prefix(),
-                                        entry.message
-                                    )
-                                })
-                                .collect();
-                            ui.ctx().copy_text(joined.join("\n"));
+                            let copied = match self.audit_tab {
+                                1 => audit_view::format_log(&self.audit, true),
+                                2 => audit_view::format_log(&self.audit, false),
+                                _ => self
+                                    .logs
+                                    .iter()
+                                    .map(|entry| {
+                                        format!(
+                                            "{} {}{}",
+                                            entry.time,
+                                            entry.severity.prefix(),
+                                            entry.message
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            };
+                            ui.ctx().copy_text(copied);
                         }
-                        if self.active_page.is_some() && ui.button("Cancel search").clicked() {
+                        if (self.active_page.is_some() || self.draft_read_cancel.is_some())
+                            && ui.button("Cancel read").clicked()
+                        {
                             self.cancel_page();
                         }
                     });
@@ -3363,13 +4500,19 @@ impl Workspace {
                 )
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.heading("Operation log");
+                        ui.selectable_value(&mut self.audit_tab, 0, "Operation Log");
+                        ui.selectable_value(&mut self.audit_tab, 1, "Search Log");
+                        ui.selectable_value(&mut self.audit_tab, 2, "Modification Log");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Close").clicked() {
                                 self.operation_log_open = false;
                             }
                         });
                     });
+                    if self.audit_tab != 0 {
+                        audit_view::show(ui, &self.audit, self.audit_tab == 1);
+                        return;
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("operation-log-drawer")
                         .auto_shrink([false, false])
@@ -3396,12 +4539,13 @@ impl Workspace {
         }
         if self.draft_drawer_open {
             egui::Panel::right("draft")
-                .default_size(380.0)
+                .default_size(320.0)
                 .min_size(260.0)
                 .resizable(true)
                 .frame(
                     egui::Frame::new()
                         .fill(palette.surface)
+                        .stroke(theme::panel_stroke(ui))
                         .inner_margin(egui::Margin::symmetric(14, 12)),
                 )
                 .show(ui, |ui| {
@@ -3417,6 +4561,10 @@ impl Workspace {
                     );
                     for action in actions {
                         match action {
+                            draft_drawer::Action::Close => {
+                                self.draft_drawer_open = false;
+                                self.discard_draft_armed = false;
+                            }
                             draft_drawer::Action::ReviewApply => {
                                 self.preview = true;
                                 self.discard_draft_armed = false;
@@ -3431,6 +4579,7 @@ impl Workspace {
                                 if clear {
                                     self.pending.clear();
                                     self.expected = None;
+                                    self.expected_entries.clear();
                                     self.destructive_confirmed = false;
                                 }
                             }
@@ -3444,6 +4593,7 @@ impl Workspace {
                                 if clear {
                                     self.pending.clear();
                                     self.expected = None;
+                                    self.expected_entries.clear();
                                     self.destructive_confirmed = false;
                                 }
                             }
@@ -3473,21 +4623,69 @@ impl Workspace {
                 (ctx.content_rect().width() * 0.45).max(180.0)
             })
             .resizable(!self.sidebar.collapsed)
-            .frame(egui::Frame::new().fill(palette.surface).inner_margin(14))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.surface)
+                    .stroke(theme::panel_stroke(ui))
+                    .inner_margin(14),
+            )
             .show(ui, |ui| self.proto1_sidebar(ui));
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.background).inner_margin(18))
             .show(ui, |ui| {
-                self.entry_view(ui);
+                if self.sidebar.mode == sidebar_view::SidebarMode::Search
+                    && self.show_search_results_in_main
+                    && self.pages.get(&Key::Search).is_some()
+                {
+                    self.search_results_main(ui);
+                } else {
+                    if self.sidebar.mode == sidebar_view::SidebarMode::Search
+                        && self.pages.get(&Key::Search).is_some()
+                    {
+                        let result_count = self.pages.entries(&Key::Search).len();
+                        let entry_label = self
+                            .selected
+                            .as_ref()
+                            .map(|e| rdn_label(&e.dn))
+                            .unwrap_or("Entry");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(egui::Button::selectable(
+                                    false,
+                                    format!("Search results ({result_count})"),
+                                ))
+                                .on_hover_text("Back to search results")
+                                .clicked()
+                            {
+                                self.show_search_results_in_main = true;
+                            }
+                            ui.label(
+                                egui::RichText::new("›")
+                                    .color(theme::colors(ui).muted)
+                                    .strong(),
+                            );
+                            ui.label(egui::RichText::new(format!("Entry: {entry_label}")).strong());
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                    }
+                    self.entry_view(ui);
+                }
             });
         self.preview_window(&ctx);
+        self.batch_modal_window(&ctx);
+        self.diff_modal_window(&ctx);
+        self.profile_io_window(&ctx);
         self.command_palette_window(&ctx);
+        self.entry_lifecycle_window(&ctx);
         self.connection_modal(&ctx);
         if self.schema_modal_open {
             let mut open = self.schema_modal_open;
             schema_modal::show(&ctx, &mut open, |ui| self.schema_view(ui));
             self.schema_modal_open = open;
         }
+        self.export_window(&ctx);
         if self.ldif_modal_open {
             let mut open = self.ldif_modal_open;
             ldif_modal::show(&ctx, &mut open, |ui| self.transfer_view(ui));
@@ -3530,6 +4728,7 @@ impl eframe::App for Workspace {
     }
 }
 
+#[cfg(test)]
 const DEFAULT_ATTRIBUTES_HEIGHT: f32 = 360.0;
 
 // Keep both panes usable on short viewports. Desired size survives entry changes.
@@ -3553,7 +4752,7 @@ fn attributes_splitter(ui: &mut egui::Ui, desired: &mut f32, available: f32) -> 
         )
     });
     let response = response
-        .on_hover_text("Drag to resize attributes · ↑/↓ when focused · double-click to reset");
+        .on_hover_text("Drag to resize attributes · Up/Down when focused · double-click to reset");
     if response.drag_started() {
         response.request_focus();
     }
@@ -3603,6 +4802,302 @@ fn attributes_splitter(ui: &mut egui::Ui, desired: &mut f32, available: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_sidebar_renders_dynamic_columns_masks_values_and_virtualizes_results() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.connected = true;
+        w.sidebar.set_mode(sidebar_view::SidebarMode::Search);
+        let mut query = fixture_query();
+        query.attrs = vec!["mail".into(), "userPassword".into()];
+        let mut page = fixture_page(1);
+        for (index, entry) in page.entries.iter_mut().enumerate() {
+            entry
+                .attrs
+                .insert("mail".into(), vec![format!("mail-{index}").into_bytes()]);
+            entry.attrs.insert(
+                "userPassword".into(),
+                vec![b"synthetic-render-hidden".to_vec()],
+            );
+        }
+        w.pages.insert(Key::Search, query, 500, page, true);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(700.0, 650.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| w.search_results_main(ui));
+            },
+        );
+        output.textures_delta.clear();
+        let mut text = String::new();
+        for shape in &output.shapes {
+            rendered_text(&shape.shape, &mut text);
+        }
+        assert!(text.contains("mail"));
+        assert!(text.contains("[credential hidden]"));
+        assert!(!text.contains("synthetic-render-hidden"));
+        assert!(!text.contains("mail-499"));
+    }
+
+    #[test]
+    fn saved_searches_and_bookmarks_persist_per_profile_and_preserve_connection_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let first = Profile::default();
+        let second = Profile::default();
+        crate::profiles::save(&path, &[first.clone(), second.clone()]).unwrap();
+        let mut w = workspace(path.clone());
+        w.profile = first.clone();
+        w.profile.endpoint = "ldaps://edited.example.org:636".into();
+        w.saved_search_name = "People".into();
+        w.base = "dc=example,dc=org".into();
+        w.filter = "(objectClass=person)".into();
+        w.attrs = "cn,mail".into();
+        w.scope = 1;
+        w.profile.request_policy.alias_deref = crate::controls::AliasDerefPolicy::Finding;
+        assert!(w.save_current_search());
+        assert!(
+            w.saved_search_name.is_empty(),
+            "save_current_search clears the name field after success"
+        );
+        assert!(w.add_bookmark("cn=Example,dc=example,dc=org".into()));
+        let config = crate::profiles::load_config(&path).unwrap();
+        assert_eq!(config.profiles[0].saved_searches.len(), 1);
+        assert_eq!(config.profiles[0].bookmarks.len(), 1);
+        assert_eq!(config.profiles[0].endpoint, first.endpoint);
+        assert!(config.profiles[1].saved_searches.is_empty());
+        assert!(config.profiles[1].bookmarks.is_empty());
+        w.filter = "(cn=other)".into();
+        w.quick_search = "stale quick filter".into();
+        w.apply_saved_search(0);
+        assert_eq!(w.filter, "(objectClass=person)");
+        assert_eq!(w.attrs, "cn,mail");
+        assert_eq!(w.scope, 1);
+        assert!(w.quick_search.is_empty());
+        assert!(!w.busy); // Applying a saved definition does not issue a search or write.
+        w.profile.saved_searches.clear();
+        w.profile.bookmarks.clear();
+        assert!(w.persist_saved_items());
+        let restored = workspace(path);
+        assert!(restored.profile.saved_searches.is_empty());
+        assert!(restored.profile.bookmarks.is_empty());
+        w.filter = "(userPassword=synthetic-only)".into();
+        assert!(!w.save_current_search());
+    }
+
+    #[test]
+    fn structured_search_and_write_outcomes_record_success_failure_and_cancel() {
+        use crate::audit_log::LogOutcome;
+        let mut w = Workspace::from_path(egui::Context::default(), None, None, true);
+        w.logging_search = Some(fixture_query());
+        w.accept_response(
+            w.generation,
+            Response::Page(
+                Key::Search,
+                fixture_query(),
+                100,
+                Box::new(fixture_page(1)),
+                true,
+            ),
+        );
+        assert_eq!(w.audit.searches().last().unwrap().count, 500);
+        w.logging_search = Some(fixture_query());
+        w.active_page = Some((Key::Search, Arc::new(AtomicBool::new(false))));
+        w.cancel_page();
+        assert_eq!(
+            w.audit.searches().last().unwrap().status,
+            LogOutcome::Cancelled
+        );
+        let count = w.audit.search_len();
+        w.accept_response(w.generation - 1, Response::Error("late result".into()));
+        assert_eq!(w.audit.search_len(), count);
+        w.logging_search = Some(fixture_query());
+        w.accept_response(w.generation, Response::Error("synthetic failure".into()));
+        assert!(matches!(
+            w.audit.searches().last().unwrap().status,
+            LogOutcome::Error(_)
+        ));
+        let dn = "cn=Example,dc=example,dc=org";
+        let writes = vec![
+            Change::Add(Entry {
+                dn: dn.into(),
+                ..Default::default()
+            }),
+            Change::Modify {
+                dn: dn.into(),
+                changes: vec![AttributeChange::Replace(
+                    "userPassword".into(),
+                    vec![b"synthetic-only-credential".to_vec()],
+                )],
+            },
+            Change::Delete(dn.into()),
+            Change::ModDn {
+                dn: dn.into(),
+                new_rdn: "cn=Renamed".into(),
+                delete_old_rdn: true,
+                new_superior: None,
+                expected: None,
+            },
+        ];
+        w.pending = writes.clone();
+        w.accept_response(w.generation, Response::Applied(4));
+        assert_eq!(w.audit.modification_len(), 4);
+        assert!(
+            w.audit
+                .modifications()
+                .all(|entry| entry.outcome == LogOutcome::Ok)
+        );
+        assert!(!w.audit.format_ldif().contains("synthetic-only-credential"));
+        w.pending = writes;
+        w.accept_response(
+            w.generation,
+            Response::ApplyFailed {
+                applied: 1,
+                error: "synthetic-only-credential".into(),
+            },
+        );
+        assert_eq!(w.audit.modification_len(), 6); // One success, one failed; unattempted writes omitted.
+        assert!(matches!(
+            w.audit.modifications().last().unwrap().outcome,
+            LogOutcome::Error(_)
+        ));
+        assert!(!w.audit.format_plain().contains("synthetic-only-credential"));
+    }
+
+    #[test]
+    fn live_search_columns_csv_and_new_file_exports_share_masked_data() {
+        let mut w = Workspace::from_path(egui::Context::default(), None, None, true);
+        let mut query = fixture_query();
+        query.attrs = vec!["mail".into(), "userPassword".into()];
+        let mut page = fixture_page(1);
+        page.entries.truncate(1);
+        page.entries[0]
+            .attrs
+            .insert("mail".into(), vec![b"=formula".to_vec()]);
+        page.entries[0]
+            .attrs
+            .insert("userPassword".into(), vec![b"synthetic-hidden".to_vec()]);
+        w.pages.insert(Key::Search, query, 25, page, true);
+        w.attrs = "cn".into(); // Editing the next query must not relabel cached results.
+        w.export_cached_csv();
+        let dialog = w.export_dialog.take().unwrap();
+        assert_eq!(dialog.format_label, "CSV");
+        assert!(dialog.path.contains("dirlark-search.csv"));
+        assert!(dialog.summary.contains("credentials masked"));
+        let csv = dialog.text;
+        assert!(csv.starts_with("dn,mail,userPassword\r\n"));
+        assert!(csv.contains("'=formula"));
+        assert!(csv.contains("[credential hidden]"));
+        assert!(!csv.contains("synthetic-hidden"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.csv");
+        saved_items::write_export(&path, &csv).unwrap();
+        let again = saved_items::write_export(&path, "replacement").unwrap_err();
+        assert!(again.contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), csv);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn loaded_schema_is_parsed_and_dn_link_navigation_loads_target() {
+        let mut w = Workspace::from_path(egui::Context::default(), None, None, true);
+        let entry = Entry { dn: "cn=schema".into(), attrs: [
+            ("objectClasses".into(), vec![b"( 2.5.6.6 NAME 'person' SUP top STRUCTURAL MUST ( sn $ cn ) MAY description )".to_vec()]),
+            ("attributeTypes".into(), vec![b"( 2.5.4.3 NAME 'cn' SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 SINGLE-VALUE )".to_vec()]),
+        ].into() };
+        w.accept_response(w.generation, Response::Schema(vec![entry]));
+        assert_eq!(w.parsed_schema.object_classes[0].must, ["sn", "cn"]);
+        assert!(w.parsed_schema.attribute_types[0].single_value);
+        let ctx = egui::Context::default();
+        w.apply_entry_action(
+            &ctx,
+            entry_view::Action::SelectDn("cn=Target,dc=example,dc=org".into()),
+        );
+        assert_eq!(
+            w.pending_read.as_deref(),
+            Some("cn=Target,dc=example,dc=org")
+        );
+        assert!(w.busy);
+    }
+
+    #[test]
+    fn full_attribute_drafts_reject_value_edits_without_mutating_pending() {
+        let dn = "cn=Fixture,dc=example,dc=org";
+        for full in [
+            AttributeChange::Replace("member".into(), vec![b"cn=A,dc=example,dc=org".to_vec()]),
+            AttributeChange::Delete("member".into(), Vec::new()),
+        ] {
+            let mut w = Workspace::from_path(egui::Context::default(), None, None, false);
+            w.selected = Some(Entry {
+                dn: dn.into(),
+                ..Default::default()
+            });
+            assert!(w.stage_change(Change::Modify {
+                dn: dn.into(),
+                changes: vec![full]
+            }));
+            let pending = w.pending.clone();
+            let expected = w.expected.clone();
+            for value_change in [
+                AttributeChange::Add("MEMBER".into(), vec![b"cn=B,dc=example,dc=org".to_vec()]),
+                AttributeChange::Delete("member".into(), vec![b"cn=A,dc=example,dc=org".to_vec()]),
+            ] {
+                assert!(!w.stage_change(Change::Modify {
+                    dn: dn.into(),
+                    changes: vec![value_change]
+                }));
+                assert!(w.pending == pending);
+                assert!(w.expected == expected);
+                assert_eq!(w.status_severity, StatusSeverity::Warning);
+                assert!(w.status.contains("conflicting staged operation"));
+            }
+        }
+    }
+
+    #[test]
+    fn value_drafts_accumulate_without_losing_other_values() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx, None, None, false);
+        let dn = "cn=Fixture,dc=example,dc=org";
+        w.selected = Some(Entry {
+            dn: dn.into(),
+            ..Default::default()
+        });
+        assert!(w.stage_change(Change::Modify {
+            dn: dn.into(),
+            changes: vec![AttributeChange::Add(
+                "member".into(),
+                vec![b"cn=A,dc=example,dc=org".to_vec()]
+            )]
+        }));
+        assert!(w.stage_change(Change::Modify {
+            dn: dn.into(),
+            changes: vec![AttributeChange::Add(
+                "member".into(),
+                vec![b"cn=B,dc=example,dc=org".to_vec()]
+            )]
+        }));
+        let Change::Modify { changes, .. } = &w.pending[0] else {
+            panic!()
+        };
+        assert_eq!(changes.len(), 2);
+        assert!(w.expected.as_ref().is_some_and(|entry| entry.dn == dn));
+        assert!(!w.preview);
+        assert!(w.draft_drawer_open);
+    }
+
     #[test]
     fn security_panel_expiry_threshold_uses_exact_timestamps_and_injected_clock() {
         let now = rcgen::date_time_ymd(2026, 1, 3).unix_timestamp();
@@ -3952,7 +5447,6 @@ mod tests {
             .into(),
         };
         w.selected = Some(entry.clone());
-        w.attributes_height = 350.0;
         let mut painted = String::new();
         for _ in 0..3 {
             let mut out = ctx.run_ui(
@@ -4012,10 +5506,6 @@ mod tests {
         w.certificate_viewer = certificate_view::Viewer::new(&entry, "userCertificate;binary", 0);
         w.accept_response(0, Response::Read(entry));
         assert!(w.certificate_viewer.is_none());
-        assert_eq!(
-            w.attributes_height, 350.0,
-            "Entry reload must preserve pane size"
-        );
     }
     fn workspace(path: PathBuf) -> Workspace {
         Workspace::from_path(egui::Context::default(), Some(path), None, false)
@@ -4465,6 +5955,8 @@ mod tests {
         w.send(Request::Apply {
             changes: w.pending.clone(),
             expected: None,
+            expected_entries: vec![],
+            policy: w.profile.request_policy,
         });
         assert!(!w.busy);
         assert!(w.status.contains("Explicitly confirm"));
@@ -4512,6 +6004,7 @@ mod tests {
             attrs: vec![],
             sort: "cn".into(),
             ordering_rule: String::new(),
+            policy: Default::default(),
         }
     }
     #[test]
@@ -5329,5 +6822,723 @@ mod tests {
         assert!(workspace.update_feedback);
         assert!(!workspace.update_pill_dismissed);
         assert!(!workspace.updater.enabled());
+    }
+
+    #[test]
+    fn batch_ops_stage_delete_plan_into_preview_with_expected_entries() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx, None, None, false);
+        w.connected = true;
+        let mut a = Entry {
+            dn: "cn=a,dc=example".into(),
+            ..Default::default()
+        };
+        a.attrs.insert("cn".into(), vec![b"a".to_vec()]);
+        let mut b = Entry {
+            dn: "cn=b,dc=example".into(),
+            ..Default::default()
+        };
+        b.attrs.insert("cn".into(), vec![b"b".to_vec()]);
+        let mut page = fixture_page(1);
+        page.entries = vec![a, b];
+        page.mode = Mode::Forward;
+        page.total = None;
+        page.offset = 1;
+        let mut query = fixture_query();
+        query.attrs = vec!["cn".into()];
+        w.pages.insert(Key::Search, query, 100, page, true);
+        w.open_batch_modal();
+        let mut state = w.batch_modal.take().expect("batch modal");
+        assert!(state.plan.as_ref().is_some_and(|p| p.len() == 2));
+        let plan = state.plan.take().unwrap();
+        w.expected_entries = plan
+            .items
+            .iter()
+            .filter_map(|i| i.expected.clone())
+            .collect();
+        w.pending = plan.items.into_iter().map(|i| i.change).collect();
+        w.preview = true;
+        assert_eq!(w.pending.len(), 2);
+        assert_eq!(w.expected_entries.len(), 2);
+        assert!(w.preview);
+        assert!(matches!(w.pending[0], Change::Delete(_)));
+    }
+
+    #[test]
+    fn profile_json_export_import_ui_keeps_zero_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let profile = Profile {
+            password_saved: true,
+            saved_searches: vec![crate::model::SavedSearch {
+                name: "q".into(),
+                base: "dc=example".into(),
+                filter: "(uid=*)".into(),
+                attrs: "cn".into(),
+                scope: 2,
+                policy: Default::default(),
+            }],
+            ..Profile::default()
+        };
+        crate::profiles::save(&path, std::slice::from_ref(&profile)).unwrap();
+        let mut w = workspace(path);
+        assert!(!w.profiles.is_empty());
+        w.profiles[0].password_saved = true;
+        w.open_profile_export();
+        let state = w.profile_io_modal.as_ref().unwrap();
+        assert!(state.text.contains("dirlark.profiles"));
+        assert!(!state.text.to_ascii_lowercase().contains("\"password\":"));
+        assert!(
+            state.text.contains("\"password_saved\": false")
+                || state.text.contains("\"password_saved\":false")
+        );
+        let imported = crate::profiles::import_profiles_json(&state.text).unwrap();
+        assert!(!imported[0].password_saved);
+        assert_eq!(imported[0].saved_searches.len(), 1);
+    }
+
+    #[test]
+    fn ldif_validate_and_format_surface_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workspace(dir.path().join("profiles.json"));
+        w.transfer = "dn: cn=broken\nchangetype: add\n".into();
+        w.validate_transfer_ldif();
+        assert!(!w.ldif_diagnostics.is_empty());
+        assert!(
+            w.ldif_diagnostics
+                .iter()
+                .any(|d| d.severity == crate::ldif_validate::Severity::Error)
+        );
+        w.transfer = "dn: cn=ok,dc=example\nchangetype: add\nobjectClass: top\ncn: ok\n".into();
+        w.format_transfer_ldif();
+        assert!(w.transfer.contains("version: 1"));
+        assert!(w.transfer.contains("changetype: add"));
+        assert!(
+            w.ldif_diagnostics
+                .iter()
+                .any(|d| d.severity == crate::ldif_validate::Severity::Info)
+        );
+    }
+
+    #[test]
+    fn dsml_import_stages_preview_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workspace(dir.path().join("profiles.json"));
+        w.connected = true;
+        w.transfer = r#"<?xml version="1.0"?>
+<batchRequest xmlns="urn:oasis:names:tc:DSML:2:0:core">
+  <addRequest dn="cn=from-dsml,dc=example">
+    <attr name="objectClass"><value>top</value></attr>
+    <attr name="cn"><value>from-dsml</value></attr>
+  </addRequest>
+</batchRequest>"#
+            .into();
+        w.stage_dsml_import();
+        assert!(w.preview);
+        assert_eq!(w.pending.len(), 1);
+        assert!(matches!(w.pending[0], Change::Add(_)));
+        assert!(w.worker.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn request_policy_admin_controls_round_trip_on_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mut profile = Profile::default();
+        profile.request_policy.manage_dsa_it = true;
+        profile.request_policy.tree_delete = true;
+        profile.request_policy.subentries = true;
+        crate::profiles::save(&path, std::slice::from_ref(&profile)).unwrap();
+        let loaded = crate::profiles::load(&path).unwrap();
+        assert!(loaded[0].request_policy.manage_dsa_it);
+        assert!(loaded[0].request_policy.tree_delete);
+        assert!(loaded[0].request_policy.subentries);
+        assert_eq!(loaded[0].request_policy.admin_kinds().len(), 3);
+    }
+
+    #[test]
+    fn multi_connection_tab_switch_preserves_parked_session() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, false);
+        w.connected = true;
+        w.profile.name = "Alpha".into();
+        w.selected = Some(Entry {
+            dn: "cn=alpha,dc=example".into(),
+            ..Default::default()
+        });
+        w.pending = vec![Change::Delete("cn=alpha,dc=example".into())];
+        let alpha_id = w.active_tab_id;
+        w.open_new_connection_tab(&ctx);
+        assert_eq!(w.connection_tabs.len(), 1);
+        assert!(!w.connected);
+        assert!(w.pending.is_empty());
+        assert!(w.selected.is_none());
+        assert_eq!(w.connection_tabs[0].id, alpha_id);
+        assert!(w.connection_tabs[0].connected);
+        assert_eq!(
+            w.connection_tabs[0]
+                .selected
+                .as_ref()
+                .map(|e| e.dn.as_str()),
+            Some("cn=alpha,dc=example")
+        );
+        w.profile.name = "Beta".into();
+        w.switch_to_parked_tab(0);
+        assert!(w.connected);
+        assert_eq!(w.profile.name, "Alpha");
+        assert_eq!(
+            w.selected.as_ref().map(|e| e.dn.as_str()),
+            Some("cn=alpha,dc=example")
+        );
+        assert_eq!(w.pending.len(), 1);
+        assert_eq!(w.connection_tabs.len(), 1);
+        assert_eq!(w.connection_tabs[0].profile.name, "Beta");
+    }
+
+    #[test]
+    fn entry_diff_masks_credentials_in_compare_text() {
+        let left = {
+            let mut e = Entry {
+                dn: "cn=u,dc=example".into(),
+                ..Default::default()
+            };
+            e.attrs
+                .insert("userPassword".into(), vec![b"{SSHA}one".to_vec()]);
+            e.attrs.insert("description".into(), vec![b"old".to_vec()]);
+            e
+        };
+        let right = {
+            let mut e = Entry {
+                dn: "cn=u,dc=example".into(),
+                ..Default::default()
+            };
+            e.attrs
+                .insert("userPassword".into(), vec![b"{SSHA}two".to_vec()]);
+            e.attrs.insert("description".into(), vec![b"new".to_vec()]);
+            e
+        };
+        let diff = crate::diff::diff_entries(&left, &right, false);
+        let text = crate::diff::format_entry_diff(&diff);
+        assert!(text.contains(crate::diff::REDACTED));
+        assert!(!text.contains("{SSHA}one"));
+        assert!(!text.contains("{SSHA}two"));
+        assert!(text.contains("M description:"));
+    }
+
+    #[test]
+    fn review_new_tab_does_not_inherit_other_tab_exports_or_opt_in() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.profile.name = "Alpha".into();
+        w.transfer = "dn: cn=Alpha,dc=example,dc=org\nuserPassword: synthetic-alpha-only\n".into();
+        w.include_credentials = true;
+        w.export_dialog = Some(saved_items::ExportDialog::new(
+            "alpha-only-data".to_string(),
+            "CSV",
+            "alpha.csv",
+            "CSV · test fixture",
+        ));
+        w.audit.push_search(
+            "dc=alpha,dc=example,dc=org",
+            "Subtree",
+            "(cn=*)",
+            1,
+            crate::audit_log::LogOutcome::Ok,
+        );
+        w.open_new_connection_tab(&ctx);
+        assert!(
+            w.transfer.is_empty()
+                && !w.include_credentials
+                && w.export_dialog.is_none()
+                && w.audit.search_len() == 0,
+            "new tab inherited LDIF={}, credential opt-in={}, pending export={}, search audit count={}",
+            !w.transfer.is_empty(),
+            w.include_credentials,
+            w.export_dialog.is_some(),
+            w.audit.search_len()
+        );
+    }
+
+    #[test]
+    fn review_tab_restore_restores_export_and_audit_owner() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.profile.name = "Alpha".into();
+        w.transfer = "alpha-only-data".into();
+        w.audit.push_search(
+            "dc=alpha,dc=example,dc=org",
+            "Subtree",
+            "(cn=*)",
+            1,
+            crate::audit_log::LogOutcome::Ok,
+        );
+        w.open_new_connection_tab(&ctx);
+        w.profile.name = "Beta".into();
+        w.transfer = "beta-only-data".into();
+        w.audit.clear();
+        w.audit.push_search(
+            "dc=beta,dc=example,dc=org",
+            "Subtree",
+            "(cn=*)",
+            1,
+            crate::audit_log::LogOutcome::Ok,
+        );
+        w.switch_to_parked_tab(0);
+        assert_eq!(w.profile.name, "Alpha");
+        let audit = w.audit.format_plain();
+        assert!(
+            w.transfer == "alpha-only-data"
+                && audit.contains("dc=alpha")
+                && !audit.contains("dc=beta"),
+            "Alpha restored with transfer={} and audit={audit}",
+            w.transfer
+        );
+    }
+
+    #[test]
+    fn review_new_tab_clears_other_connection_certificate_viewer() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.certificate_viewer = certificate_view::Viewer::from_der(&[0x30, 0x00]);
+        assert!(w.certificate_viewer.is_some());
+        w.open_new_connection_tab(&ctx);
+        assert!(
+            w.certificate_viewer.is_none(),
+            "standalone server-certificate viewer survived into the new tab"
+        );
+    }
+
+    fn batch_frame(
+        ctx: &egui::Context,
+        w: &mut Workspace,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 1200.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |_ui| w.batch_modal_window(ctx),
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn review_label_pos(shape: &egui::epaint::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.pos + egui::vec2(5.0, 5.0))
+            }
+            egui::epaint::Shape::Vec(shapes) => shapes
+                .iter()
+                .find_map(|shape| review_label_pos(shape, label)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn review_modify_mode_cannot_stage_the_previous_delete_plan() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.connected = true;
+        let entry = Entry {
+            dn: "cn=Target,dc=example,dc=org".into(),
+            attrs: [("cn".into(), vec![b"Target".to_vec()])].into(),
+        };
+        let query = Query {
+            base: "dc=example,dc=org".into(),
+            scope: 2,
+            filter: "(cn=*)".into(),
+            attrs: vec!["cn".into()],
+            sort: "cn".into(),
+            ordering_rule: String::new(),
+            policy: Default::default(),
+        };
+        let page = crate::paging::Page {
+            entries: vec![entry],
+            next: None,
+            offset: 1,
+            total: None,
+            mode: crate::paging::Mode::Limited,
+            warning: None,
+        };
+        w.pages.insert(Key::Search, query, 25, page, true);
+        w.open_batch_modal();
+        for label in ["Modify attribute(s)", "Stage for preview"] {
+            let mut pos = None;
+            for _ in 0..3 {
+                let output = batch_frame(&ctx, &mut w, Vec::new());
+                pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| review_label_pos(&shape.shape, label))
+                    .or(pos);
+            }
+            let pos = pos.expect("batch control rendered");
+            for pressed in [true, false] {
+                batch_frame(
+                    &ctx,
+                    &mut w,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+        assert!(
+            w.pending.is_empty() || matches!(w.pending[0], Change::Modify { .. }),
+            "Selecting Modify and Stage produced a Delete draft from the stale default plan"
+        );
+    }
+
+    #[test]
+    fn review_batch_preview_uses_per_dn_before_values() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        let dn = "cn=Target,dc=example,dc=org";
+        w.connected = true;
+        w.preview = true;
+        w.pending = vec![Change::Modify {
+            dn: dn.into(),
+            changes: vec![AttributeChange::Replace(
+                "description".into(),
+                vec![b"new-batch-value".to_vec()],
+            )],
+        }];
+        w.expected_entries = vec![Entry {
+            dn: dn.into(),
+            attrs: [("description".into(), vec![b"old-batch-value".to_vec()])].into(),
+        }];
+        let mut found = false;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 1200.0),
+                    )),
+                    ..Default::default()
+                },
+                |_ui| w.preview_window(&ctx),
+            );
+            output.textures_delta.clear();
+            found |= output
+                .shapes
+                .iter()
+                .any(|shape| review_label_pos(&shape.shape, "old-batch-value").is_some());
+        }
+        assert!(
+            found,
+            "batch preview reports Before 0 values and omits the known per-DN old value"
+        );
+    }
+
+    fn import_frame(
+        ctx: &egui::Context,
+        w: &mut Workspace,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 1200.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |_ui| w.profile_io_window(ctx),
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn review_import_does_not_relabel_a_live_connection_as_a_different_endpoint() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.connected = true;
+        w.profile.name = "Alpha".into();
+        w.profile.endpoint = "ldaps://alpha.example.org:636".into();
+        w.profiles = vec![w.profile.clone()];
+        w.selected = Some(Entry {
+            dn: "cn=Alpha,dc=example,dc=org".into(),
+            ..Default::default()
+        });
+        let original_endpoint = w.profile.endpoint.clone();
+        let mut incoming = w.profile.clone();
+        incoming.name = "Beta".into();
+        incoming.endpoint = "ldaps://beta.example.org:636".into();
+        let text = crate::profiles::export_profiles_json(&[incoming], false).unwrap();
+        w.profile_io_modal = Some(profile_io::State {
+            mode: profile_io::Mode::Import,
+            text,
+            ..Default::default()
+        });
+        let mut pos = None;
+        for _ in 0..3 {
+            let output = import_frame(&ctx, &mut w, Vec::new());
+            pos = output
+                .shapes
+                .iter()
+                .find_map(|s| review_label_pos(&s.shape, "Import into workspace"))
+                .or(pos);
+        }
+        let pos = pos.expect("Import button rendered");
+        for pressed in [true, false] {
+            import_frame(
+                &ctx,
+                &mut w,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(
+            w.profile_io_modal
+                .as_ref()
+                .unwrap()
+                .status
+                .as_ref()
+                .is_some_and(|s| s.contains("Imported")),
+            "Import must actually execute"
+        );
+        assert!(w.connected);
+        assert_eq!(
+            w.profile.endpoint, original_endpoint,
+            "live worker and selection remain Alpha, but the UI reports Beta"
+        );
+    }
+
+    #[test]
+    fn review_parked_compare_must_not_fall_back_to_current_connection() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.selected = Some(Entry {
+            dn: "cn=Other,dc=example,dc=org".into(),
+            ..Default::default()
+        });
+        w.open_new_connection_tab(&ctx);
+        w.selected = Some(Entry {
+            dn: "cn=Target,dc=example,dc=org".into(),
+            ..Default::default()
+        });
+        assert!(
+            w.resolve_entry_for_diff("cn=Target,dc=example,dc=org", true)
+                .is_none(),
+            "parked source fell back to the active entry, so Compare can compare the active entry with itself"
+        );
+    }
+
+    fn collect_text_rects(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::epaint::Shape::Text(t) => {
+                let text = t.galley.text().to_string();
+                if !text.trim().is_empty() {
+                    out.push((text, egui::Rect::from_min_size(t.pos, t.galley.size())));
+                }
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text_rects(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_no_pairwise_overlap(rects: &[(String, egui::Rect)], labels: &[&str], where_: &str) {
+        let selected: Vec<_> = rects
+            .iter()
+            .filter(|(text, _)| labels.iter().any(|needle| text.contains(needle)))
+            .collect();
+        for i in 0..selected.len() {
+            for j in (i + 1)..selected.len() {
+                let (a_label, a_rect) = selected[i];
+                let (b_label, b_rect) = selected[j];
+                if a_label == b_label {
+                    continue;
+                }
+                // Ignore tiny floating-point edge touches; require a real area intersection.
+                let overlap = a_rect.intersect(*b_rect);
+                assert!(
+                    overlap.width() <= 0.5 || overlap.height() <= 0.5,
+                    "{where_}: overlapping chrome text {:?} @ {:?} vs {:?} @ {:?} (overlap {:?})",
+                    a_label,
+                    a_rect,
+                    b_label,
+                    b_rect,
+                    overlap
+                );
+            }
+        }
+    }
+
+    fn paint_shell_at(size: egui::Vec2) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        icons::install_font(&ctx);
+        theme::install(&ctx);
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.selected = Some(Entry {
+            dn: "cn=Pilot,dc=example,dc=org".into(),
+            attrs: [("cn".into(), vec![b"Pilot".to_vec()])].into(),
+        });
+        let mut rects = Vec::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ui| w.render(ui),
+            );
+            output.textures_delta.clear();
+            rects.clear();
+            for shape in &output.shapes {
+                collect_text_rects(&shape.shape, &mut rects);
+            }
+        }
+        rects
+    }
+
+    #[test]
+    fn ux_top_bar_and_entry_toolbar_have_zero_text_overlap_at_1200x800() {
+        let rects = paint_shell_at(egui::vec2(1200.0, 800.0));
+        assert!(
+            rects.iter().any(|(t, _)| t.contains("DIRLARK")),
+            "heading missing: {rects:?}"
+        );
+        assert_no_pairwise_overlap(
+            &rects,
+            &[
+                "DIRLARK",
+                "Connect",
+                "Command",
+                "Draft ·",
+                "Tools",
+                "Profiles",
+                "About",
+                "Table",
+                "LDIF",
+                "Delete entry",
+                "Reload",
+            ],
+            "1200x800",
+        );
+    }
+
+    #[test]
+    fn ux_top_bar_and_entry_toolbar_have_zero_text_overlap_at_920x600() {
+        let rects = paint_shell_at(egui::vec2(920.0, 600.0));
+        assert!(
+            rects.iter().any(|(t, _)| t.contains("DIRLARK")),
+            "heading missing at min size: {rects:?}"
+        );
+        assert_no_pairwise_overlap(
+            &rects,
+            &[
+                "DIRLARK",
+                "Connect",
+                "Command",
+                "Draft ·",
+                "Tools",
+                "Profiles",
+                "About",
+                "Table",
+                "LDIF",
+                "Delete entry",
+                "Reload",
+            ],
+            "920x600",
+        );
+    }
+
+    #[test]
+    fn ux_top_bar_labels_have_no_missing_glyphs() {
+        // Johann live finding: Tools/Profiles used an unbundled ▾ (U+25BE) that rendered as [].
+        // Labels must use plain text or a Phosphor-bundled caret — never the black triangle.
+        let rects = paint_shell_at(egui::vec2(1200.0, 800.0));
+        let top_bar_needles = [
+            "DIRLARK", "Connect", "Command", "Draft", "Tools", "Profiles", "About",
+        ];
+        for needle in top_bar_needles {
+            assert!(
+                rects.iter().any(|(t, _)| t.contains(needle)),
+                "top-bar label missing from painted shell: {needle} (rects={rects:?})"
+            );
+        }
+        let forbidden = ['▾', '▼', '\u{FFFD}'];
+        let offenders: Vec<_> = rects
+            .iter()
+            .filter(|(text, _)| {
+                top_bar_needles.iter().any(|needle| text.contains(needle))
+                    && text.chars().any(|c| forbidden.contains(&c))
+            })
+            .map(|(text, _)| text.clone())
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "top-bar labels contain unbundled/missing glyphs: {offenders:?}"
+        );
+        // Tools / Profiles should use the Phosphor CaretDown private-use glyph when icon+label.
+        let caret = icons::Icon::CaretDown.glyph();
+        let tools_ok = rects
+            .iter()
+            .any(|(t, _)| (t.contains("Tools") && t.contains(caret)) || t.trim() == "Tools");
+        let profiles_ok = rects
+            .iter()
+            .any(|(t, _)| (t.contains("Profiles") && t.contains(caret)) || t.trim() == "Profiles");
+        assert!(
+            tools_ok && profiles_ok,
+            "Tools/Profiles must be plain labels or Phosphor CaretDown+label; got {rects:?}"
+        );
+    }
+
+    #[test]
+    fn ux_empty_state_offers_connect_cta_when_disconnected() {
+        let ctx = egui::Context::default();
+        icons::install_font(&ctx);
+        theme::install(&ctx);
+        let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+        w.connected = false;
+        w.selected = None;
+        let mut labels = String::new();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 800.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| w.render(ui),
+            );
+            output.textures_delta.clear();
+            labels.clear();
+            for shape in &output.shapes {
+                rendered_text(&shape.shape, &mut labels);
+            }
+        }
+        assert!(
+            labels.contains("Connect…") || labels.contains("Connect..."),
+            "empty-state Connect CTA missing: {labels}"
+        );
     }
 }

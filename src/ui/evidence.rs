@@ -95,6 +95,7 @@ pub fn workspace(ctx: egui::Context, scene: &str, path: PathBuf) -> Workspace {
         attrs: vec!["cn".into(), "uid".into(), "mail".into()],
         sort: "uid".into(),
         ordering_rule: String::new(),
+        policy: Default::default(),
     };
     app.filter = query.filter.clone();
     app.attrs = "cn,uid,mail".into();
@@ -232,9 +233,6 @@ pub fn certificate_scene(mut app: Workspace, mut entry: Entry, scene: &str) -> W
         entry
             .attrs
             .insert("userCertificate;binary".into(), vec![vec![0x30, 3, 1]]);
-    }
-    if scene == "resized" {
-        app.attributes_height = 430.0;
     }
     let choice = match scene {
         "valid" | "extensions" | "encodings" | "raw" | "compact" => {

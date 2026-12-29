@@ -14,6 +14,12 @@ pub struct Profile {
     pub tls_skip_hostname_verification: bool,
     #[serde(default)]
     pub password_saved: bool,
+    #[serde(default)]
+    pub request_policy: crate::controls::RequestPolicy,
+    #[serde(default)]
+    pub saved_searches: Vec<SavedSearch>,
+    #[serde(default)]
+    pub bookmarks: Vec<String>,
 }
 impl Default for Profile {
     fn default() -> Self {
@@ -26,11 +32,17 @@ impl Default for Profile {
             ca_bundle: String::new(),
             tls_skip_hostname_verification: false,
             password_saved: false,
+            request_policy: Default::default(),
+            saved_searches: Vec::new(),
+            bookmarks: Vec::new(),
         }
     }
 }
 impl Profile {
     pub fn validate(&self) -> Result<(), String> {
+        if self.request_policy.referral == crate::controls::ReferralPolicy::Follow {
+            return Err("Referral following is unsupported; choose Reject or Ignore".into());
+        }
         if self.tls_skip_hostname_verification && self.ca_bundle.trim().is_empty() {
             return Err(
                 "Hostname verification bypass requires an explicit CA bundle; system roots alone are not allowed".into(),
@@ -58,12 +70,42 @@ impl Profile {
         Ok(())
     }
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SavedSearch {
+    pub name: String,
+    pub base: String,
+    pub filter: String,
+    pub attrs: String,
+    pub scope: usize,
+    pub policy: crate::controls::RequestPolicy,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Entry {
     pub dn: String,
     pub attrs: BTreeMap<String, Vec<Vec<u8>>>,
 }
 impl Entry {
+    /// Optimistic preflight comparison only. Keep stored value order and Entry equality intact.
+    /// Attribute descriptions are case-insensitive; value bytes and multiplicities are exact.
+    pub fn has_same_attributes(&self, other: &Self) -> bool {
+        fn multiset(entry: &Entry) -> BTreeMap<String, Vec<&[u8]>> {
+            let mut attributes = BTreeMap::<String, Vec<&[u8]>>::new();
+            for (name, values) in &entry.attrs {
+                attributes
+                    .entry(name.to_ascii_lowercase())
+                    .or_default()
+                    .extend(values.iter().map(Vec::as_slice));
+            }
+            for values in attributes.values_mut() {
+                values.sort_unstable();
+            }
+            attributes
+        }
+        multiset(self) == multiset(other)
+    }
+
     pub fn values(&self, name: &str) -> Vec<String> {
         self.attrs
             .iter()
@@ -126,23 +168,33 @@ pub fn credential_attribute(description: &str) -> bool {
     CREDENTIAL_FRAGMENTS.iter().any(|part| base.contains(part))
         || CREDENTIAL_ATTRIBUTES.contains(&base.as_str())
 }
+/// Server-managed operational attributes that DIRLARK never writes.
+///
+/// Credential attributes are intentionally excluded: password-hash staging may
+/// write `userPassword` (and peers) after hashing. UI still masks credentials.
+pub fn operational_attribute(s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    matches!(
+        s.split(';').next().unwrap_or(""),
+        "createtimestamp"
+            | "modifytimestamp"
+            | "entryuuid"
+            | "entrycsn"
+            | "creatorsname"
+            | "modifiersname"
+            | "structuralobjectclass"
+            | "subschemasubentry"
+            | "hassubordinates"
+    )
+}
+
 pub fn protected_attribute(s: &str) -> bool {
     let s = s.to_ascii_lowercase();
     credential_attribute(&s)
+        || operational_attribute(&s)
         || matches!(
             s.split(';').next().unwrap_or(""),
-            "userpassword"
-                | "unicodepwd"
-                | "authpassword"
-                | "createtimestamp"
-                | "modifytimestamp"
-                | "entryuuid"
-                | "entrycsn"
-                | "creatorsname"
-                | "modifiersname"
-                | "structuralobjectclass"
-                | "subschemasubentry"
-                | "hassubordinates"
+            "userpassword" | "unicodepwd" | "authpassword"
         )
 }
 pub fn equality_filter(attr: &str, value: &str) -> Result<String, String> {
@@ -154,7 +206,7 @@ pub fn equality_filter(attr: &str, value: &str) -> Result<String, String> {
 /// Bound parser work before ldap3 compiles a user-supplied RFC 4515 filter.
 /// Syntax validation remains the LDAP codec's job; this enforces one framed filter.
 pub fn bounded_filter(filter: &str) -> bool {
-    let bytes = filter.as_bytes();
+    let bytes = filter.trim().as_bytes();
     if bytes.is_empty() || bytes.len() > 4096 || bytes[0] != b'(' || bytes.contains(&0) {
         return false;
     }
@@ -218,7 +270,8 @@ pub fn expand_local_path_with_home(
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(
-            "Cannot access file: enter a file path (for example ~/Downloads/entries.ldif)".into(),
+            "Cannot access file: enter a file path (for example ~/Downloads/dirlark-export.csv)"
+                .into(),
         );
     }
     if trimmed == "~" || trimmed == "$HOME" {
@@ -245,6 +298,49 @@ pub fn expand_local_path(raw: &str) -> Result<std::path::PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optimistic_attribute_comparison_uses_exact_value_multisets() {
+        let mut first = Entry::default();
+        first.attrs.insert(
+            "MEMBER".into(),
+            vec![b"one".to_vec(), b"two".to_vec(), b"one".to_vec()],
+        );
+        first
+            .attrs
+            .insert("jpegPhoto;BINARY".into(), vec![vec![0, 255], vec![0, 254]]);
+        first
+            .attrs
+            .insert("modifyTimestamp".into(), vec![b"20260101000000Z".to_vec()]);
+        let original = first.clone();
+        let mut second = Entry::default();
+        second.attrs.insert(
+            "member".into(),
+            vec![b"two".to_vec(), b"one".to_vec(), b"one".to_vec()],
+        );
+        second
+            .attrs
+            .insert("jpegphoto;binary".into(), vec![vec![0, 254], vec![0, 255]]);
+        second
+            .attrs
+            .insert("modifytimestamp".into(), vec![b"20260101000000Z".to_vec()]);
+        assert!(first.has_same_attributes(&second));
+        assert!(first == original); // Comparison must not reorder the UI's stored values.
+        assert!(first != second); // General Entry equality remains order-sensitive.
+        let equal = second.clone();
+        second.attrs.get_mut("member").unwrap().pop();
+        assert!(!first.has_same_attributes(&second)); // Counts, not merely set membership.
+        second = equal.clone();
+        second.attrs.get_mut("jpegphoto;binary").unwrap()[0][1] = 253;
+        assert!(!first.has_same_attributes(&second));
+        second = equal.clone();
+        second.attrs.remove("modifytimestamp");
+        assert!(!first.has_same_attributes(&second)); // Operational attrs are not discarded.
+        second = equal;
+        let members = second.attrs.remove("member").unwrap();
+        second.attrs.insert("member;lang-en".into(), members);
+        assert!(!first.has_same_attributes(&second)); // Attribute options still distinguish values.
+    }
+
     #[test]
     fn old_profile_json_defaults_hostname_bypass_to_off() {
         let mut value = serde_json::to_value(Profile::default()).unwrap();

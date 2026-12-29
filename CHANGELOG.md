@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.0-alpha.16 - prepared
+
+Major feature and UI/UX release implementing Directory Studio parity (entry lifecycle, schema browser, batch ops, entry/subtree diff, LDIF/DSML v2, ACL viewer, multi-connection tabs, main-pane search results table, unified Save export modal) plus Dependabot updates (#48–#52). See [alpha.16 notes](docs/releases/0.1.0-alpha.16.md) for release limits and signing status.
+
+- Entry & DIT lifecycle: `ModDn` rename/move, guided New Entry templates, Copy/Subtree Copy, value-level edits, and password hash helper (`SSHA`/`Argon2id`/`PBKDF2`).
+- Search & workbench UI: main-pane search results table with sticky headers, full-row selection, context menu, framed Saved searches, structural LDAP filter diagnosis, and unified `Save export` modal.
+- Workbench tools: RFC 4512 Schema browser + export, value viewers (X.509/images/timestamps), ACL viewer, Batch Modify/Delete, Entry/Subtree Diff, Profile JSON I/O, multi-connection tabs, LDAP controls, LDIF validator, DSML v2, and Operation/Search/Modification log tabs.
+- Bumped `tokio`, `rustls`, `muda`, `tar`, and `eframe` (#48–#52).
+
 ## 0.1.0-alpha.15 - prepared
 
 macOS-only cut: fixes swallowed pointer clicks on sidebar tree/recent/search rows and adds `signing.toml` fallback to `tools/sign_notarize_macos.py`. See [alpha.15 notes](docs/releases/0.1.0-alpha.15.md) for release limits and signing status.

@@ -180,6 +180,7 @@ mod tests {
             attrs: vec![],
             sort: "cn".into(),
             ordering_rule: String::new(),
+            policy: Default::default(),
         }
     }
     #[test]

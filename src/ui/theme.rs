@@ -49,6 +49,46 @@ pub fn palette(dark: bool) -> Palette {
 pub fn colors(ui: &egui::Ui) -> Palette {
     palette(ui.visuals().dark_mode)
 }
+
+/// 1px panel border using the theme border token.
+pub fn panel_stroke(ui: &egui::Ui) -> Stroke {
+    Stroke::new(1.0, colors(ui).border)
+}
+
+/// Clamp a preferred modal width to the visible content rect.
+pub fn clamp_modal_width(ctx: &egui::Context, preferred: f32) -> f32 {
+    let avail = ctx.content_rect().width();
+    let max = (avail - 48.0).max(240.0);
+    preferred.clamp(240.0, max.min(avail.max(240.0)))
+}
+
+/// Clamp a preferred modal height to the visible content rect.
+pub fn clamp_modal_height(ctx: &egui::Context, preferred: f32) -> f32 {
+    let avail = ctx.content_rect().height();
+    let max = (avail - 48.0).max(160.0);
+    preferred.clamp(160.0, max.min(avail.max(160.0)))
+}
+
+/// Unified modal chrome: heading on the left, Close on the right. Returns true if Close clicked.
+pub fn modal_header(ui: &mut egui::Ui, title: impl Into<egui::RichText>) -> bool {
+    let mut close = false;
+    let title = title.into();
+    egui::Sides::new().show(
+        ui,
+        |ui| {
+            ui.heading(title.clone());
+        },
+        |ui| {
+            if ui
+                .small_button(super::icons::Icon::Close.text("Close"))
+                .clicked()
+            {
+                close = true;
+            }
+        },
+    );
+    close
+}
 pub fn install(ctx: &egui::Context) {
     for mode in [egui::Theme::Dark, egui::Theme::Light] {
         let p = palette(mode == egui::Theme::Dark);

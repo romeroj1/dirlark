@@ -1,6 +1,6 @@
 use crate::{
     ldif::{AttributeChange, Change},
-    model::{Entry, Profile, protected_attribute},
+    model::{Entry, Profile, operational_attribute},
     paging::{self, Capabilities, Cursor, Mode, Page, Query},
 };
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Mod, Scope, SearchEntry, SearchOptions};
@@ -129,18 +129,25 @@ fn limit_message(code: u32) -> String {
 }
 fn convert(raw: ldap3::ResultEntry) -> Entry {
     let found = SearchEntry::construct(raw);
-    let mut attrs = std::collections::BTreeMap::new();
-    for (k, v) in found.attrs {
-        attrs.insert(k, v.into_iter().map(String::into_bytes).collect());
+    let mut attrs = std::collections::BTreeMap::<String, Vec<Vec<u8>>>::new();
+    for (name, values) in found.attrs {
+        attrs
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .extend(values.into_iter().map(String::into_bytes));
     }
-    for (k, v) in found.bin_attrs {
-        attrs.entry(k).or_insert_with(Vec::new).extend(v);
+    for (name, values) in found.bin_attrs {
+        attrs
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .extend(values);
     }
     Entry {
         dn: found.dn,
         attrs,
     }
 }
+
 pub fn tls_config(
     ca_bundle: &str,
     skip_hostname: bool,
@@ -215,11 +222,17 @@ fn capture_for_profile(
     };
     capture
 }
+struct ApplyFailure {
+    applied: usize,
+    error: String,
+}
+
 pub struct Directory {
     ldap: Ldap,
     driver: tokio::task::JoinHandle<()>,
     connection: uuid::Uuid,
     capabilities: Option<Capabilities>,
+    policy: crate::controls::RequestPolicy,
 }
 impl Drop for Directory {
     fn drop(&mut self) {
@@ -288,10 +301,13 @@ impl Directory {
             driver,
             connection: uuid::Uuid::new_v4(),
             capabilities: None,
+            policy: profile.request_policy,
         };
+        let bind_controls = crate::controls::build_controls(&directory.policy.bind_kinds());
         let result = directory
             .ldap
             .with_timeout(TIMEOUT)
+            .with_controls(bind_controls)
             .simple_bind(bind_dn, if bind_dn.is_empty() { "" } else { password })
             .await
             .map_err(network_error)?;
@@ -311,22 +327,36 @@ impl Directory {
         let mut stream = self
             .ldap
             .with_timeout(TIMEOUT)
-            .with_search_options(SearchOptions::new().sizelimit(500).timelimit(10))
-            .streaming_search_with(
-                ldap3::adapters::EntriesOnly::new(),
-                base,
-                scope,
-                filter,
-                attrs,
+            .with_search_options(
+                SearchOptions::new()
+                    .deref(self.policy.alias_deref.as_ldap())
+                    .sizelimit(500)
+                    .timelimit(10),
             )
+            .streaming_search(base, scope, filter, attrs)
             .await
             .map_err(network_error)?;
         let id = stream.ldap_handle().last_id();
         let collected = tokio::time::timeout(TIMEOUT, async {
             let mut entries = Vec::new();
-            while let Some(entry) = stream.next().await.map_err(network_error)? {
+            let mut bytes = 0usize;
+            while let Some(raw) = stream.next().await.map_err(network_error)? {
+                if raw.is_ref() && self.policy.referral == crate::controls::ReferralPolicy::Ignore {
+                    continue;
+                }
+                if raw.is_ref() || raw.is_intermediate() {
+                    return Err(
+                        "Referrals/intermediate results were not followed; results are incomplete"
+                            .into(),
+                    );
+                }
                 if entries.len() >= 500 {
                     return Err("Search exceeds the client limit of 500 entries".to_string());
+                }
+                let entry = convert(raw);
+                bytes = bytes.saturating_add(paging::entry_bytes(&entry));
+                if bytes > paging::PAGE_BYTES {
+                    return Err("Search exceeds the 2 MiB client budget".into());
                 }
                 entries.push(entry);
             }
@@ -343,30 +373,18 @@ impl Directory {
             }
         };
         let result = stream.finish().await;
-        check(result.clone())?;
-        if !result.refs.is_empty() {
+        if !(result.rc == 10 && self.policy.referral == crate::controls::ReferralPolicy::Ignore) {
+            check(result.clone())?;
+        }
+        if !result.refs.is_empty()
+            && self.policy.referral != crate::controls::ReferralPolicy::Ignore
+        {
             return Err(
                 "Search returned referrals; they were not followed and results are incomplete"
                     .into(),
             );
         }
-        Ok(entries
-            .into_iter()
-            .map(|raw| {
-                let found = SearchEntry::construct(raw);
-                let mut attrs = std::collections::BTreeMap::new();
-                for (k, v) in found.attrs {
-                    attrs.insert(k, v.into_iter().map(String::into_bytes).collect());
-                }
-                for (k, v) in found.bin_attrs {
-                    attrs.entry(k).or_insert_with(Vec::new).extend(v);
-                }
-                Entry {
-                    dn: found.dn,
-                    attrs,
-                }
-            })
-            .collect())
+        Ok(entries)
     }
     pub async fn capabilities(&mut self) -> Result<Capabilities, String> {
         if let Some(caps) = self.capabilities {
@@ -430,7 +448,7 @@ impl Directory {
         let mut total = cursor.and_then(|c| c.total);
         let mut warning = None;
         loop {
-            let controls = match mode {
+            let mut controls = match mode {
                 Mode::Vlv => paging::vlv(
                     size,
                     offset,
@@ -442,6 +460,10 @@ impl Directory {
                 Mode::Forward => vec![paging::paged(size, &cookie)],
                 Mode::Limited => vec![],
             };
+            controls.extend(crate::controls::build_controls(
+                &query.policy.search_kinds(),
+            ));
+            self.policy = query.policy;
             let (entries, result) = self.fetch_page(query, size, controls, cancelled).await?;
             let value = |oid: &str| {
                 result
@@ -450,6 +472,30 @@ impl Directory {
                     .find(|c| c.1.ctype == oid)
                     .and_then(|c| c.1.val.as_deref())
             };
+            if !result.refs.is_empty()
+                && query.policy.referral != crate::controls::ReferralPolicy::Ignore
+            {
+                return Err("Referrals were not followed; results are incomplete".into());
+            }
+            let ignored_referral = query.policy.referral == crate::controls::ReferralPolicy::Ignore
+                && (!result.refs.is_empty() || result.rc == 10);
+            if ignored_referral
+                && matches!(result.rc, 0 | 10)
+                && (result.rc == 10
+                    || (value(paging::PAGED).is_none() && value(paging::VLV_RESPONSE).is_none()))
+            {
+                return Ok(Page {
+                    entries,
+                    next: None,
+                    offset,
+                    total: None,
+                    mode: Mode::Limited,
+                    warning: Some(
+                        "Referrals ignored; results are incomplete and continuation is closed"
+                            .into(),
+                    ),
+                });
+            }
             let control_declined = value(paging::VLV_RESPONSE).is_some_and(|v| {
                 paging::vlv_response(v).is_err_and(|e| e.starts_with("Server declined VLV"))
             });
@@ -476,18 +522,18 @@ impl Directory {
                 );
                 continue;
             }
-            if !result.refs.is_empty() {
-                return Err("Referrals were not followed; results are incomplete".into());
+            if ignored_referral {
+                warning = Some("Referrals ignored; results may be incomplete".into());
             }
             let limited = matches!(result.rc, 3 | 4 | 11);
-            if result.rc != 0 && !limited {
+            if result.rc != 0 && !limited && !(result.rc == 10 && ignored_referral) {
                 check(result)?;
                 unreachable!();
             }
             let mut next = None;
             if limited {
                 warning = Some(limit_message(result.rc));
-            } else {
+            } else if result.rc != 10 {
                 match mode {
                     Mode::Forward => {
                         let missing_paging = if query.base.trim().is_empty() || query.scope == 0 {
@@ -571,11 +617,11 @@ impl Directory {
             // streaming entry/byte guards and deadline enforce the client window.
             .with_search_options(
                 SearchOptions::new()
+                    .deref(query.policy.alias_deref.as_ldap())
                     .sizelimit(if paginated { 0 } else { i32::from(size) })
                     .timelimit(10),
             )
-            .streaming_search_with(
-                ldap3::adapters::EntriesOnly::new(),
+            .streaming_search(
                 &query.base,
                 [Scope::Base, Scope::OneLevel, Scope::Subtree][usize::from(query.scope)],
                 &query.filter,
@@ -584,6 +630,7 @@ impl Directory {
             .await
             .map_err(network_error)?;
         let id = stream.ldap_handle().last_id();
+        let mut ignored_referral = false;
         let collected = tokio::time::timeout(deadline, async {
             let cancellation = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(20)).await; } };
             tokio::pin!(cancellation);
@@ -596,6 +643,7 @@ impl Directory {
                     raw = stream.next() => raw.map_err(network_error)?,
                 };
                 let Some(raw) = raw else { break; };
+                if raw.is_ref() && query.policy.referral == crate::controls::ReferralPolicy::Ignore { ignored_referral = true; continue; }
                 if raw.is_ref() || raw.is_intermediate() { return Err("Referrals/intermediate results were not followed; results are incomplete".into()); }
                 if entries.len() >= usize::from(size) { return Err("Server exceeded the requested page size; narrow the query".into()); }
                 let entry = convert(raw);
@@ -606,7 +654,14 @@ impl Directory {
             Ok(entries)
         }).await.unwrap_or_else(|_| Err("Search deadline exceeded; narrow the query or reduce page size".into()));
         match collected {
-            Ok(entries) => Ok((entries, stream.finish().await)),
+            Ok(entries) => {
+                let mut result = stream.finish().await;
+                // Record only presence; never accumulate peer referral URLs in memory.
+                if ignored_referral {
+                    result.refs.push("[ignored referral]".into());
+                }
+                Ok((entries, result))
+            }
             Err(error) => {
                 let _ = stream.ldap_handle().with_timeout(TIMEOUT).abandon(id).await;
                 let _ = stream.finish().await;
@@ -642,6 +697,24 @@ impl Directory {
         .next()
         .ok_or("Entry was not returned".into())
     }
+    async fn read_snapshot(&mut self, dn: &str, cancelled: &AtomicBool) -> Result<Entry, String> {
+        let query = Query {
+            base: dn.into(),
+            scope: 0,
+            filter: "(objectClass=*)".into(),
+            attrs: vec!["*".into(), "+".into()],
+            sort: "cn".into(),
+            ordering_rule: String::new(),
+            policy: Default::default(),
+        };
+        let (mut entries, result) = self.fetch_page(&query, 1, Vec::new(), cancelled).await?;
+        check(result.clone())?;
+        if !result.refs.is_empty() {
+            return Err("Snapshot returned referrals; nothing was staged".into());
+        }
+        entries.pop().ok_or_else(|| "Entry was not returned".into())
+    }
+
     pub async fn schema(&mut self, base: &str) -> Result<Vec<Entry>, String> {
         let root = self.read(base).await?;
         let schema = if let Some(dn) = root.values("subschemaSubentry").first() {
@@ -668,34 +741,292 @@ impl Directory {
         )
         .await
     }
+    /// Read the complete bounded source before staging any copy; never copies a truncated result.
+    pub async fn copy_subtree(
+        &mut self,
+        source: &str,
+        target: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Change>, String> {
+        if source.is_empty() || target.is_empty() || crate::dn::within(target, source)? {
+            return Err("Copy target must be outside a non-root source subtree".into());
+        }
+        crate::dn::components(source)?;
+        crate::dn::components(target)?;
+        let mut stream = self
+            .ldap
+            .with_timeout(TIMEOUT)
+            .with_search_options(
+                SearchOptions::new()
+                    .sizelimit((crate::ldif::MAX_RECORDS + 1) as i32)
+                    .timelimit(10),
+            )
+            .streaming_search(source, Scope::Subtree, "(objectClass=*)", vec!["*"])
+            .await
+            .map_err(network_error)?;
+        let id = stream.ldap_handle().last_id();
+        let collected = tokio::time::timeout(TIMEOUT, async {
+            let cancellation = async {
+                while !cancelled.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::pin!(cancellation);
+            let mut entries = Vec::new();
+            let mut bytes = 0usize;
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err("Subtree copy cancelled".to_string());
+                }
+                let raw = tokio::select! {
+                    biased;
+                    _ = &mut cancellation => return Err("Subtree copy cancelled".to_string()),
+                    raw = stream.next() => raw.map_err(network_error)?,
+                };
+                let Some(raw) = raw else {
+                    break;
+                };
+                if raw.is_ref() || raw.is_intermediate() {
+                    return Err("Copy returned a referral; nothing was staged".into());
+                }
+                if entries.len() >= crate::ldif::MAX_RECORDS {
+                    return Err("Subtree copy exceeds 250 entries; nothing was staged".into());
+                }
+                let entry = convert(raw);
+                if crate::paging::entry_bytes(&entry) > crate::paging::PAGE_BYTES {
+                    return Err(
+                        "Subtree copy entry exceeds the 2 MiB page bound; nothing was staged"
+                            .into(),
+                    );
+                }
+                bytes = bytes.saturating_add(crate::entry_draft::entry_bytes(&entry));
+                if bytes > crate::ldif::MAX_BYTES {
+                    return Err("Subtree copy exceeds 16 MiB; nothing was staged".into());
+                }
+                entries.push(entry);
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Subtree copy cancelled".into());
+            }
+            Ok(entries)
+        })
+        .await
+        .unwrap_or_else(|_| Err("Subtree copy deadline exceeded".into()));
+        let entries = match collected {
+            Ok(entries) => entries,
+            Err(error) => {
+                let _ = stream.ldap_handle().abandon(id).await;
+                let _ = stream.finish().await;
+                return Err(error);
+            }
+        };
+        let result = stream.finish().await;
+        check(result.clone())?;
+        if !result.refs.is_empty() {
+            return Err("Copy returned referrals; nothing was staged".into());
+        }
+        crate::entry_draft::copy_entries(&entries, source, target)
+    }
+
+    /// Imported renames need server snapshots before the user reviews them.
+    pub async fn prepare_changes(&mut self, changes: Vec<Change>) -> Result<Vec<Change>, String> {
+        self.prepare_changes_with_cancel(changes, &AtomicBool::new(false))
+            .await
+    }
+    pub async fn prepare_changes_with_cancel(
+        &mut self,
+        mut changes: Vec<Change>,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Change>, String> {
+        if changes.len() > crate::ldif::MAX_RECORDS {
+            return Err("Preview exceeds 250 records".into());
+        }
+        let mut bytes = 0usize;
+        for change in &mut changes {
+            if let Change::ModDn {
+                dn,
+                new_rdn,
+                new_superior,
+                expected,
+                ..
+            } = change
+            {
+                crate::dn::renamed(dn, new_rdn, new_superior.as_deref())?;
+                let source = self.read_snapshot(dn, cancelled).await?;
+                let size = crate::paging::entry_bytes(&source);
+                bytes = bytes.saturating_add(size);
+                if size > crate::paging::PAGE_BYTES || bytes > crate::ldif::MAX_BYTES {
+                    return Err("Rename snapshots exceed preview memory bounds".into());
+                }
+                *expected = Some(source);
+            }
+        }
+        Ok(changes)
+    }
+
     pub async fn apply_changes(
         &mut self,
         changes: &[Change],
         expected: Option<&Entry>,
     ) -> Result<usize, String> {
-        if let Some(original) = expected
-            && self.read(&original.dn).await? != *original
-        {
-            return Err("Entry changed on the server; reload and review the draft again".into());
+        self.apply_changes_detailed(changes, expected, &[], self.policy)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub async fn apply_changes_with_expected_entries(
+        &mut self,
+        changes: &[Change],
+        expected: Option<&Entry>,
+        expected_entries: &[Entry],
+    ) -> Result<usize, String> {
+        self.apply_changes_detailed(changes, expected, expected_entries, self.policy)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    /// Read full `*`/`+` snapshots for each DN (batch staging / optimistic baselines).
+    pub async fn prepare_batch_expected(
+        &mut self,
+        dns: &[String],
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<Entry>, String> {
+        if dns.len() > crate::batch::MAX_BATCH_RECORDS {
+            return Err(format!(
+                "Too many batch snapshots; maximum {}",
+                crate::batch::MAX_BATCH_RECORDS
+            ));
+        }
+        let mut out = Vec::with_capacity(dns.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for dn in dns {
+            let key = dn.to_ascii_lowercase();
+            if !seen.insert(key) {
+                return Err(format!("Duplicate batch snapshot DN: {dn}"));
+            }
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Batch snapshot prepare cancelled".into());
+            }
+            out.push(self.read_snapshot(dn, cancelled).await?);
+        }
+        Ok(out)
+    }
+
+    async fn apply_changes_detailed(
+        &mut self,
+        changes: &[Change],
+        expected: Option<&Entry>,
+        expected_entries: &[Entry],
+        policy: crate::controls::RequestPolicy,
+    ) -> Result<usize, ApplyFailure> {
+        self.policy = policy;
+        let batch_mode = !expected_entries.is_empty();
+        let max_records = if batch_mode {
+            crate::batch::MAX_BATCH_RECORDS
+        } else {
+            crate::ldif::MAX_RECORDS
+        };
+        if changes.len() > max_records {
+            return Err(ApplyFailure {
+                applied: 0,
+                error: format!("Too many write records; maximum {max_records}"),
+            });
+        }
+        // Index batch snapshots by lowercase DN; reject duplicates and incomplete coverage.
+        let mut expected_by_dn: std::collections::BTreeMap<String, &Entry> =
+            std::collections::BTreeMap::new();
+        if batch_mode {
+            for entry in expected_entries {
+                let key = entry.dn.to_ascii_lowercase();
+                if expected_by_dn.insert(key.clone(), entry).is_some() {
+                    return Err(ApplyFailure {
+                        applied: 0,
+                        error: format!(
+                            "Duplicate batch snapshot for {}; each target DN needs one snapshot",
+                            entry.dn
+                        ),
+                    });
+                }
+            }
+            for change in changes {
+                let key = change.dn().to_ascii_lowercase();
+                if !expected_by_dn.contains_key(&key) {
+                    return Err(ApplyFailure {
+                        applied: 0,
+                        error: format!(
+                            "Missing batch snapshot for {}; every target DN requires a full-entry expected snapshot",
+                            change.dn()
+                        ),
+                    });
+                }
+            }
+        } else if let Some(original) = expected {
+            expected_by_dn.insert(original.dn.to_ascii_lowercase(), original);
+        }
+        // Legacy single-expected draft path: verify once up front.
+        if !batch_mode && let Some(original) = expected {
+            let current = self
+                .read_snapshot(&original.dn, &AtomicBool::new(false))
+                .await
+                .map_err(|error| ApplyFailure { applied: 0, error })?;
+            if current.dn != original.dn || !current.has_same_attributes(original) {
+                return Err(ApplyFailure {
+                    applied: 0,
+                    error: "Entry changed on the server; reload and review the draft again".into(),
+                });
+            }
         }
         for (applied, change) in changes.iter().enumerate() {
+            if batch_mode {
+                let original = expected_by_dn
+                    .get(&change.dn().to_ascii_lowercase())
+                    .expect("coverage validated");
+                let current = self
+                    .read_snapshot(&original.dn, &AtomicBool::new(false))
+                    .await
+                    .map_err(|error| ApplyFailure { applied, error })?;
+                if current.dn != original.dn || !current.has_same_attributes(original) {
+                    return Err(ApplyFailure {
+                        applied,
+                        error: format!(
+                            "{applied}/{} records applied; stopped: entry {} changed on the server; reload and review the batch again",
+                            changes.len(),
+                            original.dn
+                        ),
+                    });
+                }
+            }
             if let Err(error) = self.apply(change).await {
-                return Err(format!(
-                    "{applied}/{} records applied; stopped: {error}",
-                    changes.len()
-                ));
+                return Err(ApplyFailure {
+                    applied,
+                    error: format!(
+                        "{applied}/{} records applied; stopped: {error}",
+                        changes.len()
+                    ),
+                });
             }
         }
         Ok(changes.len())
     }
+    fn write_controls_for(&self, change: &Change) -> Vec<ldap3::controls::RawControl> {
+        let op = match change {
+            Change::Add(_) => crate::controls::WriteOpKind::Add,
+            Change::Delete(_) => crate::controls::WriteOpKind::Delete,
+            Change::Modify { .. } => crate::controls::WriteOpKind::Modify,
+            Change::ModDn { .. } => crate::controls::WriteOpKind::ModDn,
+        };
+        crate::controls::build_controls(&self.policy.write_kinds_for(op))
+    }
+
     pub async fn apply(&mut self, change: &Change) -> Result<(), String> {
-        if change.dn().is_empty() {
+        if change.dn().trim().is_empty() {
             return Err("Root DSE writes are forbidden".into());
         }
+        let controls = self.write_controls_for(change);
         let result = match change {
             Change::Add(e) => {
-                if e.attrs.keys().any(|a| protected_attribute(a)) {
-                    return Err("Protected attributes cannot be imported".into());
+                if e.attrs.keys().any(|a| operational_attribute(a)) {
+                    return Err("Operational attributes cannot be imported".into());
                 }
                 let attrs = e
                     .attrs
@@ -707,9 +1038,47 @@ impl Directory {
                         )
                     })
                     .collect();
-                self.ldap.with_timeout(TIMEOUT).add(&e.dn, attrs).await
+                self.ldap
+                    .with_timeout(TIMEOUT)
+                    .with_controls(controls)
+                    .add(&e.dn, attrs)
+                    .await
             }
-            Change::Delete(dn) => self.ldap.with_timeout(TIMEOUT).delete(dn).await,
+            Change::Delete(dn) => {
+                self.ldap
+                    .with_timeout(TIMEOUT)
+                    .with_controls(controls)
+                    .delete(dn)
+                    .await
+            }
+            Change::ModDn {
+                dn,
+                new_rdn,
+                delete_old_rdn,
+                new_superior,
+                expected,
+            } => {
+                crate::dn::renamed(dn, new_rdn, new_superior.as_deref())?;
+                let original = expected
+                    .as_ref()
+                    .ok_or("Rename requires a source snapshot; load and preview it first")?;
+                let current = self.read_snapshot(dn, &AtomicBool::new(false)).await?;
+                if !crate::dn::within(&original.dn, dn)?
+                    || !crate::dn::within(dn, &original.dn)?
+                    || !original.has_same_attributes(&current)
+                    || !crate::dn::within(&current.dn, dn)?
+                    || !crate::dn::within(dn, &current.dn)?
+                {
+                    return Err(
+                        "Entry changed on the server; reload and review the rename again".into(),
+                    );
+                }
+                self.ldap
+                    .with_timeout(TIMEOUT)
+                    .with_controls(controls)
+                    .modifydn(dn, new_rdn, *delete_old_rdn, new_superior.as_deref())
+                    .await
+            }
             Change::Modify { dn, changes } => {
                 let mut mods = Vec::new();
                 for c in changes {
@@ -718,8 +1087,8 @@ impl Directory {
                         | AttributeChange::Replace(a, v)
                         | AttributeChange::Delete(a, v) => (a, v),
                     };
-                    if protected_attribute(name) {
-                        return Err("Protected attribute is read-only".into());
+                    if operational_attribute(name) {
+                        return Err("Operational attribute is read-only".into());
                     }
                     let name = name.as_bytes().to_vec();
                     let values = values.iter().cloned().collect();
@@ -729,7 +1098,11 @@ impl Directory {
                         AttributeChange::Delete(..) => Mod::Delete(name, values),
                     });
                 }
-                self.ldap.with_timeout(TIMEOUT).modify(dn, mods).await
+                self.ldap
+                    .with_timeout(TIMEOUT)
+                    .with_controls(controls)
+                    .modify(dn, mods)
+                    .await
             }
         }
         .map_err(network_error)?;
@@ -754,9 +1127,28 @@ pub enum Request {
     CloseCursors(Vec<Cursor>),
     Read(String),
     Schema(String),
+    PrepareChanges {
+        changes: Vec<Change>,
+        cancelled: Arc<AtomicBool>,
+    },
+    /// Fetch full `*`/`+` snapshots for each change DN, then stage with those baselines.
+    PrepareBatch {
+        changes: Vec<Change>,
+        cancelled: Arc<AtomicBool>,
+    },
+    CopySubtree {
+        source: String,
+        target: String,
+        cancelled: Arc<AtomicBool>,
+    },
     Apply {
         changes: Vec<Change>,
+        /// Single-entry optimistic snapshot (inline edit / rename drafts).
         expected: Option<Entry>,
+        /// Per-DN snapshots for batch ops (`src/batch.rs` PlannedChange.expected).
+        expected_entries: Vec<Entry>,
+        /// Session request policy (admin controls + alias/referral) for this apply.
+        policy: crate::controls::RequestPolicy,
     },
     SaveProfiles(std::path::PathBuf, Vec<Profile>, Option<String>),
     ForgetPassword(
@@ -778,7 +1170,18 @@ pub enum Response {
     Closed,
     Read(Entry),
     Schema(Vec<Entry>),
+    CopyStaged(Vec<Change>),
+    ChangesPrepared(Vec<Change>),
+    /// Batch plan with full-entry optimistic snapshots (one per change DN).
+    BatchPrepared {
+        changes: Vec<Change>,
+        expected_entries: Vec<Entry>,
+    },
     Applied(usize),
+    ApplyFailed {
+        applied: usize,
+        error: String,
+    },
     Saved,
     PasswordForgotten {
         id: uuid::Uuid,
@@ -931,9 +1334,46 @@ async fn execute(directory: &mut Option<Directory>, request: Request) -> Result<
                 }
                 Request::Read(dn) => Ok(Response::Read(d.read(&dn).await?)),
                 Request::Schema(base) => Ok(Response::Schema(d.schema(&base).await?)),
-                Request::Apply { changes, expected } => Ok(Response::Applied(
-                    d.apply_changes(&changes, expected.as_ref()).await?,
+                Request::PrepareChanges { changes, cancelled } => Ok(Response::ChangesPrepared(
+                    d.prepare_changes_with_cancel(changes, &cancelled).await?,
                 )),
+                Request::PrepareBatch { changes, cancelled } => {
+                    let dns: Vec<String> = changes.iter().map(|c| c.dn().to_string()).collect();
+                    let expected_entries = d.prepare_batch_expected(&dns, &cancelled).await?;
+                    Ok(Response::BatchPrepared {
+                        changes,
+                        expected_entries,
+                    })
+                }
+                Request::CopySubtree {
+                    source,
+                    target,
+                    cancelled,
+                } => Ok(Response::CopyStaged(
+                    d.copy_subtree(&source, &target, &cancelled).await?,
+                )),
+                Request::Apply {
+                    changes,
+                    expected,
+                    expected_entries,
+                    policy,
+                } => Ok(
+                    match d
+                        .apply_changes_detailed(
+                            &changes,
+                            expected.as_ref(),
+                            &expected_entries,
+                            policy,
+                        )
+                        .await
+                    {
+                        Ok(count) => Response::Applied(count),
+                        Err(failure) => Response::ApplyFailed {
+                            applied: failure.applied,
+                            error: failure.error,
+                        },
+                    },
+                ),
                 _ => unreachable!(),
             }
         }
