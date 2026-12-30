@@ -1,17 +1,77 @@
-# Public alpha release workflow — preparation only
+# Public alpha release workflow
 
-The .github/workflows/release.yml definition is JSON-form YAML (valid YAML; structural tests use the standard library). Changes to it need maintainer review, and only the maintainer pushes `.github/workflows/**`. A tag is created only after native CI is green on the commit it names, and only by the maintainer.
+Day-to-day development is on Forgejo `jojo/dirlark`. GitHub [`romeroj1/dirlark`](https://github.com/romeroj1/dirlark) is the **publish mirror**: scrubbed source, tags, and draft pre-releases only. Agents never tag, push the public tip, create releases, or hold Apple credentials. The maintainer does those steps.
 
-Only push of a v* tag triggers it; there is no workflow_dispatch, PR, workflow_run or pull_request_target path. The helper accepts only 0.1.0 alpha tags, verifies the tag already identifies the checked-out public commit and that it is on origin/main. No automatic tag creation/movement. Windows x64 uses native MSVC with the C runtime statically linked, macOS-15 is native arm64, Linux uses Ubuntu 24.04 x64. No Intel, installers, self-hosted runners, internal registry or signing identity.
+## Current flow (Forgejo → scrubbed public tip → draft → local sign)
 
-Build jobs have contents:read, persisted checkout credentials disabled, pinned actions/tools, two-way matrix concurrency, and full native public checks. Compile-time stamping uses the tag version, public commit and build-start UTC. Each immutable run artifact has the archive, a target-specific checksum and BUILD sidecar; every archive includes matching BUILD.json, LICENSE/NOTICE, README/release notes and third-party licence metadata/texts. No dependency cache is shared with a privileged job.
+```
+Forgejo main
+    → tools/release_prepare_public.py (strip .forgejo/**, strip lab Reviewed-on trailers)
+    → Forgejo public-main + GitHub main
+    → annotated tag v0.1.0-alpha.N
+    → local macOS build + GitHub draft pre-release
+    → tools/release_sign_local.py (Developer ID + notarize)
+    → python3 tools/release_sign_local.py <tag> --publish
+```
 
-The separate fresh publish runner needs all builds successful, checks out the same reviewed commit without persisted credentials, downloads artifacts from this run only, never installs dependencies/builds/runs binaries, and validates the exact three platform sets/hashes/embedded identity. Only this job has contents:write. Only its draft step receives GitHub's ephemeral automatic token, via GH_TOKEN; **no stored repository/organization secrets** are used. That token is necessarily the authority to create a GitHub draft, not a signing identity. Unspecified permissions are none; no actions:write, id-token, packages or attestations permission.
+### 1. Prepare release notes on Forgejo `main`
 
-The helper invokes gh with --verify-tag --draft --prerelease --latest=false, refuses an existing release rather than overwrite, and verifies draft/pre-release flags afterward. There is no public-publish/edit path. A failed upload may leave an incomplete draft; Johann must inspect/clean it manually before an explicitly approved rerun. Artifact checksums and BUILD metadata are integrity/provenance records, not publisher signatures or proof of reproducibility. Before manually publishing, Johann downloads and checks every asset and follows docs/release-candidate.md. No changes to repository settings/protection are made by this preparation.
+Merge the usual PR that adds `docs/releases/<version>.md` and a `## <version>` entry in `CHANGELOG.md`. Working tree must be clean. Tag shape is only `v0.1.0-alpha.N` (`tools/release_package.version`).
 
-Pin provenance: `actions/checkout` v5.1.0 (`fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09`), `actions/upload-artifact` v7.0.2 (`cf430e030ddbb5b0abf93d22962f4752f3646cd9`), and `actions/download-artifact` v8.0.2 (`9000827ccba6bdab643e8b6fd33ac0654aef8333`), all pinned to full commit SHAs. The build matrix uploads `release-out/*` as the default archived artifact named `alpha-${{ matrix.platform }}`; it errors when files are missing and retains each artifact for 7 days. The publish job downloads this run's `alpha-*` artifacts to `release-downloads` with `merge-multiple: false`, preserving one directory per artifact (`release-downloads/alpha-<platform>/`). Each directory contains that platform's archive, target-specific `BUILD-<target>.json` and `SHA256SUMS-<target>`; the collector validates the exact platform sets, hashes and embedded identity before making a draft. This layout depends on the upload action's default archive behavior and the download action's separate-directory behavior. See the [upload v7.0.2 release](https://github.com/actions/upload-artifact/releases/tag/v7.0.2), [upload action README](https://github.com/actions/upload-artifact#not-uploading-to-the-same-artifact), [download v8.0.2 release](https://github.com/actions/download-artifact/releases/tag/v8.0.2), and [download action README](https://github.com/actions/download-artifact#download-all-artifacts).
+### 2. Scrub and verify (`tools/release_prepare_public.py`)
 
-Repository tests verify that actions are full-SHA pinned and test the artifact collector with synthetic archives. `tests/test_release.py` also asserts the configured upload name/path/retention and download pattern/path/separate-directory settings; it does not exercise GitHub's artifact service or prove the two actions work together in a live release run. Runner OS labels are fixed supported versions, not immutable VM digests; BUILD records compiler/target and exact public source. Linux tarballs target that glibc baseline; compatibility with older distros is not claimed.
+From a clean checkout that has `origin/main` fetched:
 
-Official references: [workflow permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions), [release draft/prerelease API semantics](https://docs.github.com/en/rest/releases/releases#create-a-release), [hosted runner architecture](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Signing/notarization is deliberately absent from this CI workflow; from alpha.4 Johann may Developer-ID sign and notarize the macOS zip locally and replace it in the draft, following [signing.md](releases/signing.md) (the workflow itself stays tag-only and draft-only, and Windows stays unsigned). Never advise disabling OS protections.
+```
+python3 tools/release_prepare_public.py v0.1.0-alpha.N --dry-run
+python3 tools/release_prepare_public.py v0.1.0-alpha.N --answer-yes   # maintainer only
+```
+
+`--dry-run` (safe default for agents) clones `origin/main` into a temporary directory, rewrites that clone with `git filter-branch` so that:
+
+- every `.forgejo/**` path is removed from history (`git rm -rf --cached --ignore-unmatch .forgejo`);
+- commit messages lose `Reviewed-on:` lines that name the lab domain, while the PR title, body, and noreply trailers stay;
+
+then runs `python3 tools/public_ci.py guard` and `python3 tools/public_ci.py secrets` **without** `DIRLARK_ALLOW_FORGEJO_CI`, and fails if the lab domain or the internal CI node name remain in the scrubbed tree or commit messages. It does not push, tag, build, or open a draft.
+
+`--answer-yes` (maintainer) does the scrub, then:
+
+1. Force-with-lease pushes the scrubbed tip to Forgejo `origin/public-main` and GitHub `github/main`.
+2. Creates an annotated tag `v0.1.0-alpha.N` with the GitHub noreply committer identity (`Johann Romero <3598542+romeroj1@users.noreply.github.com>`) and pushes that tag to `github` and `origin`.
+3. Builds the macOS archive (`RELEASE_TAG=<tag> RELEASE_PLATFORM=macos python3 tools/release_workflow.py build`), writes combined `SHA256SUMS` under `release-out/`, and opens a GitHub **draft** pre-release (`gh release create … --verify-tag --draft --prerelease --latest=false`).
+4. Prints the exact final command for the maintainer:
+
+```
+python3 tools/release_sign_local.py v0.1.0-alpha.N --publish
+```
+
+Windows and Linux archives are outside this macOS-local prepare path (same as recent macOS-only alphas). Add them later only when a reviewed native build for that platform exists.
+
+### 3. Sign, notarize, publish
+
+Follow [releases/signing.md](releases/signing.md). Prefer the one-command driver:
+
+```
+python3 tools/release_sign_local.py v0.1.0-alpha.N
+python3 tools/release_sign_local.py v0.1.0-alpha.N --publish
+```
+
+Publishing stays a separate, explicit decision after the draft assets and notes are verified. See also [release-candidate.md](release-candidate.md).
+
+### What must never land on GitHub
+
+- `.forgejo/` (lab Actions, runner labels, internal image pins)
+- `Reviewed-on:` trailers that name the lab Forgejo host
+- Lab hostnames, private IPs, personal home paths, or other private identifiers (`tools/public_guard.py`, optional out-of-repo `DIRLARK_GUARD_EXTRA`)
+
+Canonical Forgejo `main` keeps `.forgejo/` for in-house Check. Only the scrubbed `public-main` / GitHub `main` line is public.
+
+## Historical context (retired GitHub Actions draft workflow)
+
+Earlier alphas used a tag-triggered GitHub Actions workflow under `.github/workflows/release.yml` (JSON-form YAML). That path is **retired**: the public repository no longer carries `.github/workflows/`, and day-to-day CI is Forgejo Check. Git history still has the old definition if it is ever needed for archaeology.
+
+For reference, that workflow was tag-only (`v*`), draft-only, and matrix-built Windows x64 (MSVC, static CRT), macOS-15 arm64, and Ubuntu 24.04 x64. Build jobs used `contents:read`, disabled persisted credentials, pinned actions by full commit SHA, and wrote per-platform archives plus `BUILD-<target>.json` and `SHA256SUMS-<target>`. A separate publish job with `contents:write` validated the three platform sets and called `gh release create` with `--verify-tag --draft --prerelease --latest=false`. No stored repository secrets, no automatic public publish, no tag creation inside the workflow. Pin provenance at retirement included `actions/checkout` v5.1.0 (`fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09`), `actions/upload-artifact` v7.0.2 (`cf430e030ddbb5b0abf93d22962f4752f3646cd9`), and `actions/download-artifact` v8.0.2 (`9000827ccba6bdab643e8b6fd33ac0654aef8333`).
+
+`tools/release_draft.py` and the `draft` step of `tools/release_workflow.py` still encode that CI collector contract for tests; the current maintainer path does not invoke them.
+
+Official references for the old draft semantics: [workflow permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions), [release draft/prerelease API](https://docs.github.com/en/rest/releases/releases#create-a-release), [hosted runner architecture](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Signing and notarization were always absent from CI; from alpha.4 the maintainer Developer-ID signs the macOS zip locally per [releases/signing.md](releases/signing.md). Never advise disabling OS protections.
