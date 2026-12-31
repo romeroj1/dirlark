@@ -4186,7 +4186,7 @@ impl Workspace {
             self.updater.check_now();
         }
     }
-    /// Compact Rex-style header status pill for updater state (findings 2 + 5).
+    /// Compact updater notice in the bottom status bar.
     fn updater_pill(&mut self, ui: &mut egui::Ui) {
         let enabled = self.updater.enabled();
         let state = self.updater.state().clone();
@@ -4205,7 +4205,7 @@ impl Workspace {
             (
                 p.border,
                 icons::Icon::Info,
-                "Updates need a stamped release".to_owned(),
+                "Release build only".to_owned(),
                 false,
             )
         } else {
@@ -4231,13 +4231,13 @@ impl Workspace {
                 crate::updater::State::Ready { version, .. } => (
                     p.accent,
                     icons::Icon::TlsVerified,
-                    format!("Restart for {version}"),
+                    format!("Restart {version}"),
                     false,
                 ),
                 crate::updater::State::Failed(message) => {
                     let short = one_line(message);
-                    let short = if short.len() > 42 {
-                        format!("{}…", &short[..short.floor_char_boundary(40)])
+                    let short = if short.chars().count() > 28 {
+                        format!("{}…", short.chars().take(27).collect::<String>())
                     } else {
                         short
                     };
@@ -4324,7 +4324,7 @@ impl Workspace {
             .show(ui, |ui| {
                 self.connection_tab_bar(ui, &ctx);
                 // Non-overlapping two-zone heading: left primary chrome, right utilities.
-                // Sequential allocate_ui (not dual &mut closures) so updater_pill can borrow self.
+                // Reserve a fixed utility zone independently of update notifications.
                 let available = ui.available_width();
                 let right_budget = 300.0_f32.min(available * 0.42).max(200.0);
                 let left_width =
@@ -4459,7 +4459,6 @@ impl Workspace {
                                     ui.close();
                                 }
                             });
-                            self.updater_pill(ui);
                             let previous = self.appearance;
                             egui::ComboBox::from_id_salt("appearance")
                                 .width(88.0)
@@ -4569,6 +4568,7 @@ impl Workspace {
                         {
                             self.cancel_page();
                         }
+                        self.updater_pill(ui);
                     });
                 });
             });
@@ -7443,7 +7443,9 @@ mod tests {
             egui::epaint::Shape::Text(t) => {
                 let text = t.galley.text().to_string();
                 if !text.trim().is_empty() {
-                    out.push((text, egui::Rect::from_min_size(t.pos, t.galley.size())));
+                    // Wrapped horizontal labels can share an origin with leading indentation.
+                    // Measure painted glyphs rather than the galley’s reserved layout space.
+                    out.push((text, t.visual_bounding_rect()));
                 }
             }
             egui::epaint::Shape::Vec(shapes) => {
@@ -7559,6 +7561,104 @@ mod tests {
             ],
             "920x600",
         );
+    }
+
+    #[test]
+    fn ux_update_notice_stays_in_status_bar_without_overlap_at_920x600() {
+        for cancel_visible in [false, true] {
+            let ctx = egui::Context::default();
+            icons::install_font(&ctx);
+            theme::install(&ctx);
+            let mut w = Workspace::from_path(ctx.clone(), None, None, true);
+            w.request_update_check();
+            assert!(!w.updater.enabled()); // Synthetic notice only; no network check.
+            if cancel_visible {
+                w.draft_read_cancel = Some(Arc::new(AtomicBool::new(false)));
+            }
+            let mut rects = Vec::new();
+            let mut panels = None;
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(920.0, 600.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let heading_id = ui.scope_id().with_salt(egui::IdSalt::new("app-heading"));
+                        let status_id = ui.scope_id().with_salt(egui::IdSalt::new("status"));
+                        w.render(ui);
+                        panels = Some((
+                            egui::containers::panel::PanelState::load(&ctx, heading_id)
+                                .unwrap()
+                                .outer_rect,
+                            egui::containers::panel::PanelState::load(&ctx, status_id)
+                                .unwrap()
+                                .outer_rect,
+                        ));
+                    },
+                );
+                output.textures_delta.clear();
+                rects.clear();
+                for shape in &output.shapes {
+                    collect_text_rects(&shape.shape, &mut rects);
+                }
+            }
+            let (heading, status) = panels.unwrap();
+            for needle in ["About", "Profiles", "System", "?"] {
+                let (_, rect) = rects
+                    .iter()
+                    .find(|(label, _)| label.trim().ends_with(needle))
+                    .expect("heading utility visible");
+                assert!(
+                    heading.expand(0.5).contains_rect(*rect),
+                    "heading utility clipped: {needle}"
+                );
+            }
+            for needle in ["Operation log", "Copy"] {
+                let (_, rect) = rects
+                    .iter()
+                    .find(|(label, _)| label.contains(needle))
+                    .expect("status action visible");
+                assert!(
+                    status.expand(0.5).contains_rect(*rect),
+                    "status action clipped: {needle}"
+                );
+            }
+            let (label, pill) = rects
+                .iter()
+                .find(|(label, _)| label == "Release build only")
+                .expect("update notice visible");
+            assert!(
+                status.contains_rect(*pill),
+                "pill must be inside status bar: {label} {pill:?} {status:?}"
+            );
+            assert!(
+                !heading.intersects(*pill),
+                "notice must not consume heading space"
+            );
+            for (name, panel) in [("app-heading", heading), ("status", status)] {
+                let texts: Vec<_> = rects
+                    .iter()
+                    .filter(|(_, rect)| panel.contains(rect.center()))
+                    .cloned()
+                    .collect();
+                let labels: Vec<_> = texts.iter().map(|(label, _)| label.as_str()).collect();
+                assert_no_pairwise_overlap(&texts, &labels, name);
+                for (label, rect) in &texts {
+                    assert!(
+                        panel.expand(0.5).contains_rect(*rect),
+                        "{name}: clipped {label:?} {rect:?}"
+                    );
+                }
+            }
+            assert_eq!(
+                rects.iter().any(|(t, _)| t == "Cancel read"),
+                cancel_visible
+            );
+        }
     }
 
     #[test]
