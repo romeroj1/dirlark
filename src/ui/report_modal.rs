@@ -431,9 +431,9 @@ fn summary_strip(ui: &mut egui::Ui, report: &Report) {
                         if value("Used") != "Unknown" || value("Max") != "Unknown" {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{} / {} bytes used / max",
-                                    value("Used"),
-                                    value("Max")
+                                    "{} / {} used / max",
+                                    format_bytes(value("Used")),
+                                    format_bytes(value("Max"))
                                 ))
                                 .small()
                                 .color(p.muted),
@@ -477,11 +477,25 @@ fn summary_strip(ui: &mut egui::Ui, report: &Report) {
     });
 }
 
+/// Display binary-scaled storage estimates; keep missing values explicit.
+fn format_bytes(value: &str) -> String {
+    let Ok(bytes) = value.parse::<u64>() else {
+        return value.into();
+    };
+    let (scale, unit) = if bytes >= 1024 * 1024 * 1024 {
+        (1024.0 * 1024.0 * 1024.0, "GB")
+    } else if bytes >= 1024 * 1024 {
+        (1024.0 * 1024.0, "MB")
+    } else {
+        (1024.0, "KB")
+    };
+    format!("{:.1} {unit}", bytes as f64 / scale)
+}
+
 fn grid_value(ui: &mut egui::Ui, width: f32, text: egui::RichText) {
-    let height = ui.text_style_height(&egui::TextStyle::Body);
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, height),
-        egui::Layout::left_to_right(egui::Align::Center),
+    // Start at the cell top and let the full wrapped content determine its height.
+    ui.scope_builder(
+        egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min)),
         |ui| {
             ui.set_width(width);
             ui.add(egui::Label::new(text).wrap());
@@ -552,11 +566,25 @@ fn section_card(ui: &mut egui::Ui, section: &report::Section) {
                 .striped(true)
                 .show(ui, |ui| {
                     for row in &section.rows {
-                        grid_value(ui, 240.0, egui::RichText::new(&row.label).color(p.muted));
+                        let storage_bytes = section.key == "storage"
+                            && [":Used", ":Free", ":Max"]
+                                .iter()
+                                .any(|suffix| row.key.ends_with(suffix));
+                        let label = if storage_bytes {
+                            row.label.replace(" bytes (estimated)", " (estimated)")
+                        } else {
+                            row.label.clone()
+                        };
+                        let value = if storage_bytes {
+                            format_bytes(&row.value)
+                        } else {
+                            row.value.clone()
+                        };
+                        grid_value(ui, 240.0, egui::RichText::new(label).color(p.muted));
                         grid_value(
                             ui,
                             value_width,
-                            egui::RichText::new(&row.value)
+                            egui::RichText::new(value)
                                 .monospace()
                                 .color(tone_color(p, row.tone)),
                         );
@@ -706,6 +734,23 @@ pub(super) fn evidence(left: Uuid) -> State {
             section.rows[0].key = "0:expiry".into();
         }
         report.sections.push(section);
+    }
+    if let Some(storage) = report.sections.iter_mut().find(|s| s.key == "storage") {
+        storage.push(
+            "database:Used",
+            "cn=Database 1,cn=Databases,cn=Monitor — Used bytes (estimated)",
+            "966367641",
+        );
+        storage.push(
+            "database:Free",
+            "cn=Database 1,cn=Databases,cn=Monitor — Free bytes (estimated)",
+            "49152",
+        );
+        storage.push(
+            "database:Max",
+            "cn=Database 1,cn=Databases,cn=Monitor — Max bytes (estimated)",
+            "1073741824",
+        );
     }
     let mut limits = report::Section::new("limits", "Server limits");
     limits.state = report::State::Restricted(50);
