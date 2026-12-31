@@ -239,6 +239,17 @@ class Release:
             return LOCK_FAILED.format(keychain=keychain)
         return None if result.returncode == 0 else LOCK_FAILED.format(keychain=keychain)
 
+    def cleanup_failed_precheck_work(self, work, work_preexisted):
+        """Remove a work dir created for a failed pre-check so the default path can be retried."""
+        if not work.exists():
+            return
+        if not work_preexisted:
+            shutil.rmtree(work)
+            return
+        originals = work / 'originals'
+        if originals.is_dir():
+            shutil.rmtree(originals)
+
     # -- the whole run ---------------------------------------------------------------------------------
     def process(self, tag, work, dry_run=False, assets=None, publish=False, skip_selftest=False, strict_binary=False):
         match = TAG.fullmatch(tag)
@@ -258,15 +269,21 @@ class Release:
         work = Path(work)
         if work.exists() and any(work.iterdir()):
             raise ReleaseError('Work directory must not exist or must be empty')
+        work_preexisted = work.exists()
         originals = Path(assets) if dry_run else work / 'originals'
         body = None
-        if not dry_run:
-            self.call(['gh', 'auth', 'status'])
-            body = self.check_draft(tag)
-            originals.mkdir(parents=True)
-            self.gh('release', 'download', tag, '--dir', str(originals))
-        sums, ci_zip, ci_build = self.verified_assets(originals, version)
-        self.check_tag_commit(tag, ci_build)
+        try:
+            if not dry_run:
+                self.call(['gh', 'auth', 'status'])
+                body = self.check_draft(tag)
+                originals.mkdir(parents=True)
+                self.gh('release', 'download', tag, '--dir', str(originals))
+            sums, ci_zip, ci_build = self.verified_assets(originals, version)
+            self.check_tag_commit(tag, ci_build)
+        except BaseException:
+            if not dry_run:
+                self.cleanup_failed_precheck_work(work, work_preexisted)
+            raise
         self.out(f'Draft {tag}: {len(sums)} assets verified against SHA256SUMS; BUILD commit equals the tag commit')
         signer = self.signer_factory(env, run=self.run, which=self.which, out=self.out)
         signed_dir = work / 'signed'

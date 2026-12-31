@@ -181,16 +181,28 @@ class SignLocal(unittest.TestCase):
             world = World(tmp)
             (world.remote / 'dirlark-0.1.0-alpha.4-x86_64-pc-windows-msvc.zip').write_bytes(b'tampered')
             rel, _ = self.release(world)
+            work = Path(tmp) / 'work'
             with self.assertRaisesRegex(driver.ReleaseError, 'Checksum mismatch'):
-                rel.process(TAG, Path(tmp) / 'work')
+                rel.process(TAG, work)
             self.assertEqual(world.interactive_calls, [])
+            self.assertFalse(work.exists(), 'failed pre-check must remove the work directory it created')
         with tempfile.TemporaryDirectory() as tmp:
             world = World(tmp)
             (world.remote / 'BUILD-aarch64-apple-darwin.json').write_text(json.dumps({'source_commit': 'b' * 40}))
             world.write_sums()
             rel, _ = self.release(world)
+            work = Path(tmp) / 'work'
             with self.assertRaisesRegex(driver.ReleaseError, 'does not match the local tag'):
-                rel.process(TAG, Path(tmp) / 'work')
+                rel.process(TAG, work)
+            self.assertFalse(work.exists(), 'failed tag check must remove the work directory it created')
+            # Retry with a corrected BUILD must be able to reuse the default work path.
+            (world.remote / 'BUILD-aarch64-apple-darwin.json').write_text(
+                json.dumps({'source_commit': COMMIT, 'signed': False})
+            )
+            world.write_sums()
+            receipt = rel.process(TAG, work)
+            self.assertIsNotNone(receipt)
+            self.assertTrue((work / 'originals').is_dir())
 
     def test_failed_signing_locks_keychain_and_leaves_draft_untouched(self):
         world, _, _, error = self.run_all(notary_status='Invalid')
