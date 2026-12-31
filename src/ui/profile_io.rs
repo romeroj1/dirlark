@@ -213,12 +213,17 @@ impl Workspace {
                     refresh_export = true;
                 }
             }
-            ui.add(
-                egui::TextEdit::multiline(&mut state.text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(16),
-            );
+            let json_max_height = (ctx.content_rect().height() - 280.0).clamp(160.0, 360.0);
+            egui::ScrollArea::vertical()
+                .max_height(json_max_height)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut state.text)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(16),
+                    );
+                });
             if state.mode == Mode::Import {
                 ui.label(
                     egui::RichText::new("Load from file")
