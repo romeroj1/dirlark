@@ -276,6 +276,30 @@ def push_scrubbed(root: Path, tag: str, run=default_run) -> None:
             raise PrepareError(tagged.stderr or f'git push {remote} {tag} failed')
 
 
+def fetch_published_tag(checkout: Path, tag: str, run=default_run) -> None:
+    """Fetch the newly pushed tag into the calling repository for release_sign_local."""
+    attempts = (
+        ['git', 'fetch', 'origin', '--tags', '--force'],
+        ['git', 'fetch', 'github', f'refs/tags/{tag}:refs/tags/{tag}', '--force'],
+    )
+    errors = []
+    for command in attempts:
+        result = run(command, cwd=checkout, check=False)
+        if result.returncode == 0:
+            present = run(
+                ['git', 'rev-parse', f'refs/tags/{tag}^{{commit}}'],
+                cwd=checkout,
+                check=False,
+            )
+            if present.returncode == 0 and (present.stdout or '').strip():
+                return
+            errors.append((present.stderr or present.stdout or f'{tag} missing after fetch').strip())
+        else:
+            errors.append((result.stderr or result.stdout or ' '.join(command)).strip())
+    detail = '\n'.join(err for err in errors if err) or f'failed to fetch {tag}'
+    raise PrepareError(f'failed to fetch tag {tag} into calling repository:\n{detail}')
+
+
 def build_macos_archive(root: Path, tag: str, run=default_run) -> Path:
     # release_package.identity requires the tagged commit to be on origin/main.
     head = run(['git', 'rev-parse', 'HEAD'], cwd=root, check=False)
@@ -355,9 +379,11 @@ class PreparePublic:
     def publish(self, work: Path, tag: str, version: str) -> None:
         create_annotated_tag(work, tag, version, run=self.run)
         push_scrubbed(work, tag, run=self.run)
+        fetch_published_tag(self.root, tag, run=self.run)
         assets = build_macos_archive(work, tag, run=self.run)
         create_draft_release(work, tag, version, assets, run=self.run)
         self.out(f'Draft pre-release created for {tag} from scrubbed commit.')
+        self.out(f'Fetched {tag} into local checkout for release_sign_local.')
         self.out('Maintainer final step (local sign + publish):')
         self.out(final_sign_command(tag))
 

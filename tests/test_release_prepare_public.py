@@ -167,6 +167,66 @@ class ReleasePreparePublic(unittest.TestCase):
                 raise AssertionError(f'unexpected cmd: {cmd}')
             prepare.assert_no_lab_leaks(root, run=fake_run)
 
+    def test_fetch_published_tag_tries_origin_then_github(self):
+        recorded = []
+
+        def run(command, **kwargs):
+            recorded.append(list(command))
+            cwd = kwargs.get('cwd')
+            if command[:4] == ['git', 'fetch', 'origin', '--tags']:
+                return Result()
+            if command[:2] == ['git', 'rev-parse'] and 'refs/tags/' in command[-1]:
+                self.assertEqual(cwd, Path('/checkout'))
+                return Result(stdout='c' * 40 + '\n')
+            return Result(returncode=1, stderr=f'unexpected: {command}')
+
+        prepare.fetch_published_tag(Path('/checkout'), 'v0.1.0-alpha.17', run=run)
+        self.assertEqual(recorded[0][:4], ['git', 'fetch', 'origin', '--tags'])
+        self.assertIn('--force', recorded[0])
+        self.assertTrue(any(c[:2] == ['git', 'rev-parse'] for c in recorded))
+
+    def test_publish_fetches_tag_into_calling_checkout(self):
+        recorded = []
+        lines = []
+
+        def run(command, **kwargs):
+            recorded.append(list(command))
+            if command[:3] == ['git', 'tag', '-a']:
+                return Result()
+            if command[:2] == ['git', 'fetch'] and command[2] in ('origin', 'github'):
+                return Result()
+            if command[:2] == ['git', 'push']:
+                return Result()
+            if command[:2] == ['git', 'rev-parse']:
+                if 'refs/tags/' in command[-1]:
+                    return Result(stdout='d' * 40 + '\n')
+                return Result(stdout='e' * 40 + '\n')
+            if command[:2] == ['git', 'update-ref']:
+                return Result()
+            if command[0] == sys.executable and 'release_workflow.py' in command[1]:
+                out = Path(kwargs['cwd']) / 'release-out'
+                out.mkdir(exist_ok=True)
+                (out / 'dirlark-0.1.0-alpha.17-aarch64-apple-darwin.zip').write_bytes(b'zip')
+                return Result()
+            if command[:3] == ['gh', 'release', 'create']:
+                return Result()
+            return Result(returncode=1, stderr=f'unexpected: {command}')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'checkout'
+            work = Path(tmp) / 'scrubbed'
+            root.mkdir()
+            work.mkdir()
+            (work / 'docs' / 'releases').mkdir(parents=True)
+            (work / 'docs' / 'releases' / '0.1.0-alpha.17.md').write_text('# notes\n', encoding='utf-8')
+            driver = prepare.PreparePublic(root, run=run, out=lines.append)
+            with patch.object(prepare.release_package, 'digest', return_value='a' * 64):
+                driver.publish(work, 'v0.1.0-alpha.17', '0.1.0-alpha.17')
+
+        fetch_cmds = [c for c in recorded if c[:3] == ['git', 'fetch', 'origin'] and '--tags' in c]
+        self.assertTrue(fetch_cmds, recorded)
+        self.assertTrue(any('Fetched v0.1.0-alpha.17 into local checkout' in line for line in lines))
+
 
 if __name__ == '__main__':
     unittest.main()
