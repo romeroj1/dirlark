@@ -257,7 +257,11 @@ pub fn smart_filter(input: &str) -> Result<String, String> {
         return Ok(input.into());
     }
     let v = ldap3::ldap_escape(input);
-    let filter = format!("(|(uid={v})(cn=*{v}*)(mail={v}))");
+    let filter = if input.chars().count() < 3 {
+        format!("(|(uid={v})(cn={v})(mail={v}))")
+    } else {
+        format!("(|(uid={v}*)(cn={v}*)(mail={v}*))")
+    };
     if filter.len() > 4096 {
         return Err("Escaped filter exceeds 4 KiB; refine your search".into());
     }
@@ -401,7 +405,7 @@ mod tests {
     fn smart_search_escapes_injection_and_preserves_deliberate_raw_filters() {
         assert_eq!(
             smart_filter(" a*)(uid=*) ").unwrap(),
-            "(|(uid=a\\2a\\29\\28uid=\\2a\\29)(cn=*a\\2a\\29\\28uid=\\2a\\29*)(mail=a\\2a\\29\\28uid=\\2a\\29))"
+            "(|(uid=a\\2a\\29\\28uid=\\2a\\29*)(cn=a\\2a\\29\\28uid=\\2a\\29*)(mail=a\\2a\\29\\28uid=\\2a\\29*))"
         );
         assert_eq!(smart_filter("(uid=example)").unwrap(), "(uid=example)");
         assert_eq!(smart_filter("").unwrap(), "(objectClass=*)");

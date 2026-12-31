@@ -78,6 +78,14 @@ fn security_tone(failed: bool, seconds_left: Option<i64>, hostname_skipped: bool
     }
 }
 
+#[derive(Default)]
+struct RowCache {
+    generation: Option<(uuid::Uuid, u64)>,
+    roots: Vec<String>,
+    browse: Arc<Vec<sidebar_view::Row>>,
+    search: Arc<Vec<Entry>>,
+    columns: Arc<Vec<String>>,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum StatusSeverity {
     #[default]
@@ -209,6 +217,7 @@ pub struct Workspace {
     roots: Vec<String>,
     tree_focus_requested: Option<usize>,
     pages: PageCache,
+    row_cache: RowCache,
     release: Vec<Cursor>,
     active_page: Option<(Key, Arc<AtomicBool>)>,
     page_size: u16,
@@ -692,10 +701,11 @@ impl Workspace {
             roots: vec![],
             tree_focus_requested: None,
             pages: PageCache::default(),
+            row_cache: RowCache::default(),
             release: vec![],
             active_page: None,
             page_size: 100,
-            sort: "cn".into(),
+            sort: String::new(),
             ordering_rule: String::new(),
             #[cfg(test)]
             seek_position: 1,
@@ -1014,10 +1024,10 @@ impl Workspace {
                 base: dn,
                 scope: 1,
                 filter: "(objectClass=*)".into(),
-                attrs: vec!["numSubordinates".into(), "objectClass".into()],
-                sort: self.sort.clone(),
-                ordering_rule: self.ordering_rule.clone(),
-                policy: Default::default(),
+                attrs: vec!["hasSubordinates".into(), "objectClass".into()],
+                sort: String::new(),
+                ordering_rule: String::new(),
+                policy: self.profile.request_policy,
             },
             self.page_size,
             None,
@@ -1074,9 +1084,37 @@ impl Workspace {
             self.accept_response(generation, response);
         }
     }
+    fn mark_connection_reset(&mut self) {
+        self.connected = false;
+        self.pages.clear();
+        self.release.clear();
+        self.pending_read = None;
+        self.report_modal = None;
+        self.connection_details_open = true;
+    }
     fn accept_response(&mut self, generation: u64, response: Response) {
+        let (response, reset) = match response {
+            Response::ConnectionReset(original) => {
+                let original = match *original {
+                    Response::Error(error) => {
+                        Response::Error(format!("{error}. {}", crate::directory::CONNECTION_RESET))
+                    }
+                    other => other,
+                };
+                (original, true)
+            }
+            other => (other, false),
+        };
         if generation != self.generation {
+            // A cancelled request may finish later. Do not interrupt an explicit reconnect.
+            if reset && generation < self.generation && !self.busy {
+                self.mark_connection_reset();
+                self.warn(crate::directory::CONNECTION_RESET.into());
+            }
             return;
+        }
+        if reset {
+            self.mark_connection_reset();
         }
         if matches!(response, Response::Closed) {
             return;
@@ -1084,6 +1122,9 @@ impl Workspace {
         self.busy = false;
         let active = self.active_page.take();
         match response {
+            Response::ConnectionReset(_) => {
+                unreachable!("connection reset envelopes are unwrapped above")
+            }
             Response::CredentialStatus(status) => {
                 if let Err(message) = &status {
                     self.remember = false;
@@ -1946,13 +1987,9 @@ impl Workspace {
                 });
         }
 
-        let browse_rows = self.sidebar_browse_rows();
-        let search_entries: Vec<Entry> = self
-            .pages
-            .entries(&Key::Search)
-            .into_iter()
-            .map(|(_, entry)| entry.clone())
-            .collect();
+        self.refresh_row_cache();
+        let browse_rows = self.row_cache.browse.clone();
+        let search_result_count = self.row_cache.search.len();
         let search_has_more = self
             .pages
             .get(&Key::Search)
@@ -1977,7 +2014,7 @@ impl Workspace {
                 page_size: &mut self.page_size,
                 search_attrs: &mut self.attrs,
                 request_policy: &mut self.profile.request_policy,
-                search_results: &search_entries,
+                search_result_count,
                 search_has_more,
                 search_warning: search_warning.as_deref(),
                 filter_error: filter_error.as_ref().map(|err| err.user_message.as_str()),
@@ -1995,6 +2032,24 @@ impl Workspace {
             self.apply_sidebar_action(action);
         }
     }
+    fn refresh_row_cache(&mut self) {
+        let generation = (self.active_tab_id, self.pages.generation());
+        if self.row_cache.generation != Some(generation) || self.row_cache.roots != self.roots {
+            let search: Vec<Entry> = self
+                .pages
+                .entries(&Key::Search)
+                .into_iter()
+                .map(|(_, e)| e.clone())
+                .collect();
+            self.row_cache = RowCache {
+                generation: Some(generation),
+                roots: self.roots.clone(),
+                browse: Arc::new(self.sidebar_browse_rows()),
+                columns: Arc::new(self.cached_search_columns(&search)),
+                search: Arc::new(search),
+            };
+        }
+    }
     fn sidebar_browse_rows(&self) -> Vec<sidebar_view::Row> {
         let mut rows = Vec::new();
         for row in tree_rows(&self.roots, &self.pages) {
@@ -2006,7 +2061,7 @@ impl Workspace {
                         label: rdn_label(&dn).to_string(),
                         depth: row.depth,
                         icon: row.icon,
-                        expandable: count.map(|n| n > 0).unwrap_or(true),
+                        expandable: row.expandable,
                         expanded,
                         child_hint: count,
                     });
@@ -2387,13 +2442,9 @@ impl Workspace {
         const CELL_PAD: f32 = 8.0;
 
         let palette = theme::colors(ui);
-        let rows: Vec<Entry> = self
-            .pages
-            .entries(&Key::Search)
-            .into_iter()
-            .map(|(_, entry)| entry.clone())
-            .collect();
-        let columns = self.cached_search_columns(&rows);
+        self.refresh_row_cache();
+        let rows = self.row_cache.search.clone();
+        let columns = self.row_cache.columns.clone();
         let cached = self.pages.get(&Key::Search);
         let has_more = cached.is_some_and(|q| q.next.is_some());
         let warning = cached.and_then(|q| q.warning.clone());
@@ -2870,7 +2921,8 @@ impl Workspace {
                         }
                     });
                 });
-                field(ui, "Server sort attribute (VLV)", &mut self.sort);
+                field(ui, "Server sort attribute (VLV, opt-in)", &mut self.sort);
+                ui.small("Leave sort blank for unsorted forward paging. Server sorting may scan the full candidate set.");
                 field(
                     ui,
                     "Ordering rule OID (optional, VLV)",
@@ -2922,7 +2974,7 @@ impl Workspace {
             ui.label(format!(
                 "{} · {} cached rows{}{}",
                 page_mode(q.mode),
-                self.pages.entries(&Key::Search).len(),
+                self.pages.entry_count(&Key::Search),
                 q.total
                     .map(|n| format!(" · server VLV count {n}"))
                     .unwrap_or_default(),
@@ -3663,6 +3715,7 @@ enum TreeKind {
     Notice(String),
 }
 struct TreeRow {
+    expandable: bool,
     depth: usize,
     kind: TreeKind,
     #[allow(dead_code)]
@@ -3707,6 +3760,7 @@ fn tree_rows(roots: &[String], cache: &PageCache) -> Vec<TreeRow> {
         };
         if query.evicted {
             rows.push(TreeRow {
+                expandable: true,
                 depth: depth + 1,
                 kind: TreeKind::Notice(
                     "Earlier children evicted · collapse/reload to revisit".into(),
@@ -3716,19 +3770,18 @@ fn tree_rows(roots: &[String], cache: &PageCache) -> Vec<TreeRow> {
             });
         }
         for (offset, entry) in cache.entries(&key) {
-            let count = entry
-                .values("numSubordinates")
-                .first()
-                .and_then(|s| s.parse().ok())
-                .or_else(|| {
-                    cache
-                        .get(&Key::Children(entry.dn.clone()))
-                        .and_then(|q| q.total)
-                        .map(u64::from)
-                });
+            let count = cache
+                .get(&Key::Children(entry.dn.clone()))
+                .and_then(|q| q.total)
+                .map(u64::from);
+            let expandable = !entry
+                .values("hasSubordinates")
+                .iter()
+                .any(|value| value.eq_ignore_ascii_case("FALSE"));
             rows.push(TreeRow {
                 depth: depth + 1,
                 kind: TreeKind::Node(entry.dn.clone(), count),
+                expandable,
                 source: Some((key.clone(), offset)),
                 icon: icons::node_icon(&entry.values("objectClass"), &entry.dn),
             });
@@ -3736,6 +3789,7 @@ fn tree_rows(roots: &[String], cache: &PageCache) -> Vec<TreeRow> {
         }
         if cache.entries(&key).is_empty() && query.next.is_none() && query.warning.is_none() {
             rows.push(TreeRow {
+                expandable: true,
                 depth: depth + 1,
                 kind: TreeKind::Notice("No child entries".into()),
                 source: None,
@@ -3744,6 +3798,7 @@ fn tree_rows(roots: &[String], cache: &PageCache) -> Vec<TreeRow> {
         }
         if let Some(message) = &query.warning {
             rows.push(TreeRow {
+                expandable: true,
                 depth: depth + 1,
                 kind: TreeKind::Notice(message.clone()),
                 source: None,
@@ -3752,6 +3807,7 @@ fn tree_rows(roots: &[String], cache: &PageCache) -> Vec<TreeRow> {
         }
         if query.next.is_some() {
             rows.push(TreeRow {
+                expandable: true,
                 depth: depth + 1,
                 kind: TreeKind::More(dn.to_string()),
                 source: None,
@@ -3763,6 +3819,7 @@ fn tree_rows(roots: &[String], cache: &PageCache) -> Vec<TreeRow> {
     let mut seen = BTreeSet::new();
     for root in roots {
         rows.push(TreeRow {
+            expandable: true,
             depth: 0,
             kind: TreeKind::Node(
                 root.clone(),
@@ -4669,7 +4726,7 @@ impl Workspace {
                     if self.sidebar.mode == sidebar_view::SidebarMode::Search
                         && self.pages.get(&Key::Search).is_some()
                     {
-                        let result_count = self.pages.entries(&Key::Search).len();
+                        let result_count = self.pages.entry_count(&Key::Search);
                         let entry_label = self
                             .selected
                             .as_ref()
@@ -5773,24 +5830,28 @@ mod tests {
     fn tree_navigation_skips_sentinels_and_finds_parent_without_fetching() {
         let rows = vec![
             TreeRow {
+                expandable: true,
                 depth: 0,
                 kind: TreeKind::Node("dc=test".into(), None),
                 source: None,
                 icon: icons::Icon::Other,
             },
             TreeRow {
+                expandable: true,
                 depth: 1,
                 kind: TreeKind::Node("ou=A,dc=test".into(), None),
                 source: None,
                 icon: icons::Icon::Other,
             },
             TreeRow {
+                expandable: true,
                 depth: 1,
                 kind: TreeKind::More("dc=test".into()),
                 source: None,
                 icon: icons::Icon::Other,
             },
             TreeRow {
+                expandable: true,
                 depth: 1,
                 kind: TreeKind::Node("ou=B,dc=test".into(), None),
                 source: None,
@@ -6577,7 +6638,7 @@ mod tests {
         w.quick_search = "alice".into();
         w.run_search();
         assert_eq!(
-            w.filter, "(|(uid=alice)(cn=*alice*)(mail=alice))",
+            w.filter, "(|(uid=alice*)(cn=alice*)(mail=alice*))",
             "run_search must apply quick_search when filter is still default"
         );
         assert!(w.busy);
@@ -6610,10 +6671,10 @@ mod tests {
         // When filter is still default or matches the last generated filter, typing in quick_search updates it.
         w.quick_search = "al".into();
         w.sync_quick_search_filter();
-        assert_eq!(w.filter, "(|(uid=al)(cn=*al*)(mail=al))");
+        assert_eq!(w.filter, "(|(uid=al)(cn=al)(mail=al))");
         w.quick_search = "alice".into();
         w.sync_quick_search_filter();
-        assert_eq!(w.filter, "(|(uid=alice)(cn=*alice*)(mail=alice))");
+        assert_eq!(w.filter, "(|(uid=alice*)(cn=alice*)(mail=alice*))");
 
         // User hand-edits the LDAP filter field.
         w.filter = "(&(objectClass=person)(uid=alice))".into();
@@ -6633,10 +6694,10 @@ mod tests {
 
         // Explicitly clicking "Use smart filter" replaces the filter and re-couples quick_search.
         assert!(w.apply_quick_search_filter());
-        assert_eq!(w.filter, "(|(uid=bob)(cn=*bob*)(mail=bob))");
+        assert_eq!(w.filter, "(|(uid=bob*)(cn=bob*)(mail=bob*))");
         w.quick_search = "carol".into();
         w.sync_quick_search_filter();
-        assert_eq!(w.filter, "(|(uid=carol)(cn=*carol*)(mail=carol))");
+        assert_eq!(w.filter, "(|(uid=carol*)(cn=carol*)(mail=carol*))");
     }
     #[test]
     fn ldif_file_load_and_save_report_specific_errors_and_create_0600_files() {
@@ -7571,5 +7632,107 @@ mod tests {
             labels.contains("Connect…") || labels.contains("Connect..."),
             "empty-state Connect CTA missing: {labels}"
         );
+    }
+    #[test]
+    fn child_requests_preserve_policy_and_avoid_counting_or_sorting() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::from_path(ctx, None, None, true);
+        let (sender, requests) = std::sync::mpsc::sync_channel(4);
+        let (_, receiver) = std::sync::mpsc::sync_channel(4);
+        w.worker = Worker { sender, receiver };
+        w.connected = true;
+        w.sort = "cn".into();
+        w.profile.request_policy.alias_deref = crate::controls::AliasDerefPolicy::Always;
+        w.load_children("dc=example,dc=org".into());
+        let (_, request) = requests.try_recv().unwrap();
+        let Request::Page { query, .. } = request else {
+            panic!("expected page request");
+        };
+        assert_eq!(query.attrs, ["hasSubordinates", "objectClass"]);
+        assert_eq!(query.scope, 1);
+        assert!(query.sort.is_empty());
+        assert!(query.ordering_rule.is_empty());
+        assert_eq!(query.policy, w.profile.request_policy);
+    }
+    #[test]
+    fn rendered_rows_reuse_allocations_until_page_content_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workspace(dir.path().join("profiles.json"));
+        w.roots = vec!["dc=scale".into()];
+        w.pages
+            .insert(Key::Search, fixture_query(), 500, fixture_page(1), true);
+        w.refresh_row_cache();
+        let search = w.row_cache.search.clone();
+        let browse = w.row_cache.browse.clone();
+        w.pages.touch(&Key::Search, 1);
+        w.refresh_row_cache();
+        assert!(Arc::ptr_eq(&search, &w.row_cache.search));
+        assert!(Arc::ptr_eq(&browse, &w.row_cache.browse));
+        w.pages.clear();
+        w.refresh_row_cache();
+        assert!(w.row_cache.search.is_empty());
+        assert!(!Arc::ptr_eq(&search, &w.row_cache.search));
+        let old = w.row_cache.browse.clone();
+        w.active_tab_id = uuid::Uuid::new_v4();
+        w.refresh_row_cache();
+        assert!(!Arc::ptr_eq(&old, &w.row_cache.browse));
+    }
+    #[test]
+    fn child_expandability_uses_boolean_and_keeps_missing_values_expandable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workspace(dir.path().join("profiles.json"));
+        w.roots = vec!["dc=scale".into()];
+        let mut page = fixture_page(1);
+        page.entries.truncate(3);
+        page.entries[0]
+            .attrs
+            .insert("hasSubordinates".into(), vec![b"FALSE".to_vec()]);
+        page.entries[1]
+            .attrs
+            .insert("hasSubordinates".into(), vec![b"TRUE".to_vec()]);
+        let dns: Vec<_> = page.entries.iter().map(|e| e.dn.clone()).collect();
+        w.pages.insert(
+            Key::Children("dc=scale".into()),
+            fixture_query(),
+            500,
+            page,
+            true,
+        );
+        let rows = w.sidebar_browse_rows();
+        assert!(!rows.iter().find(|r| r.id == dns[0]).unwrap().expandable);
+        assert!(rows.iter().find(|r| r.id == dns[1]).unwrap().expandable);
+        assert!(rows.iter().find(|r| r.id == dns[2]).unwrap().expandable);
+    }
+    #[test]
+    fn cleanup_connection_loss_handles_cancel_generations_and_preserves_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = workspace(dir.path().join("profiles.json"));
+        w.connected = true;
+        w.generation = 2;
+        w.accept_response(
+            1,
+            Response::ConnectionReset(Box::new(Response::Error("Search cancelled".into()))),
+        );
+        assert!(!w.connected);
+        assert!(w.status.contains("reconnect"));
+        w.connected = true;
+        w.busy = true;
+        w.accept_response(
+            1,
+            Response::ConnectionReset(Box::new(Response::Error("Search cancelled".into()))),
+        );
+        assert!(
+            w.connected && w.busy,
+            "stale cancellation must not interrupt a reconnect"
+        );
+        w.accept_response(
+            2,
+            Response::ConnectionReset(Box::new(Response::ApplyFailed {
+                applied: 1,
+                error: "Read failed".into(),
+            })),
+        );
+        assert!(!w.connected && !w.busy);
+        assert_eq!(w.status, "Read failed");
     }
 }
