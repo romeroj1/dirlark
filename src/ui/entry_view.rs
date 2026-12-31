@@ -494,21 +494,25 @@ fn table_view(
                                 state.add_attribute = name.clone();
                                 state.adding = true;
                             }
-                            name_row.response.context_menu(|ui| {
-                                if !busy
-                                    && !protected_attribute(name)
-                                    && ui.button("Add value").clicked()
-                                {
-                                    state.cancel_edit();
-                                    state.add_attribute = name.clone();
-                                    state.adding = true;
-                                    ui.close();
-                                }
-                                if ui.button("Copy attribute name").clicked() {
-                                    actions.push(Action::CopyText(name.clone()));
-                                    ui.close();
-                                }
-                            });
+                            // horizontal() responses are hover-only unless we add Sense::click.
+                            name_row
+                                .response
+                                .interact(egui::Sense::click())
+                                .context_menu(|ui| {
+                                    if !busy
+                                        && !protected_attribute(name)
+                                        && ui.button("Add value").clicked()
+                                    {
+                                        state.cancel_edit();
+                                        state.add_attribute = name.clone();
+                                        state.adding = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy attribute name").clicked() {
+                                        actions.push(Action::CopyText(name.clone()));
+                                        ui.close();
+                                    }
+                                });
                             if state.show_value_counts {
                                 ui.small(format!(
                                     "{} {}",
@@ -591,15 +595,18 @@ fn attribute_value(
                 state.begin_password_hash();
             }
         });
-        cred_row.response.context_menu(|ui| {
-            if name.eq_ignore_ascii_case("userPassword")
-                && !busy
-                && ui.button("Set password hash…").clicked()
-            {
-                state.begin_password_hash();
-                ui.close();
-            }
-        });
+        cred_row
+            .response
+            .interact(egui::Sense::click())
+            .context_menu(|ui| {
+                if name.eq_ignore_ascii_case("userPassword")
+                    && !busy
+                    && ui.button("Set password hash…").clicked()
+                {
+                    state.begin_password_hash();
+                    ui.close();
+                }
+            });
         return;
     }
 
@@ -672,10 +679,9 @@ fn attribute_value(
                     entry.attrs.get(name).map(|v| v.len()).unwrap_or(1),
                     value.len()
                 ));
-                let hovered = ui.ui_contains_pointer();
-                if hovered
-                    && icons::button(ui, icons::Icon::Certificate, "View certificate", true)
-                        .clicked()
+                // Always paint the button: a hover gate made it disappear while moving
+                // the pointer onto the control, so clicks never landed.
+                if icons::button(ui, icons::Icon::Certificate, "View certificate", true).clicked()
                 {
                     actions.push(Action::OpenCertificate {
                         attribute: name.to_string(),
@@ -683,19 +689,24 @@ fn attribute_value(
                     });
                 }
             });
-            cert_row.response.context_menu(|ui| {
-                if ui.button("View certificate").clicked() {
-                    actions.push(Action::OpenCertificate {
-                        attribute: name.to_string(),
-                        index,
-                    });
-                    ui.close();
-                }
-                if ui.button("Copy value").clicked() {
-                    actions.push(Action::CopyText(copy_value_text(value)));
-                    ui.close();
-                }
-            });
+            // Sense::click on the row + container menu so right-click works even on the
+            // child View certificate button (which also senses clicks).
+            cert_row
+                .response
+                .interact(egui::Sense::click())
+                .container_context_menu(|ui| {
+                    if ui.button("View certificate").clicked() {
+                        actions.push(Action::OpenCertificate {
+                            attribute: name.to_string(),
+                            index,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Copy value").clicked() {
+                        actions.push(Action::CopyText(copy_value_text(value)));
+                        ui.close();
+                    }
+                });
         });
         return;
     }
@@ -736,10 +747,11 @@ fn attribute_value(
             }
         }
     });
-    row.response
+    let row_response = row.response.interact(egui::Sense::click());
+    row_response
         .clone()
         .on_hover_text("Right-click for value actions");
-    row.response.context_menu(|ui| {
+    row_response.context_menu(|ui| {
         if !protected_attribute(name) && !busy {
             if ui.button("Edit value").clicked() {
                 start_edit = true;
@@ -1257,6 +1269,200 @@ mod tests {
             !actions
                 .iter()
                 .any(|action| matches!(action, Action::Stage(_)))
+        );
+    }
+
+    fn shape_text_pos(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::epaint::Shape::Text(shape) if shape.galley.text().contains(needle) => {
+                Some(shape.pos + egui::vec2(4.0, 4.0))
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                shapes.iter().find_map(|shape| shape_text_pos(shape, needle))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn view_certificate_button_is_visible_and_clickable_without_hover() {
+        let ctx = egui::Context::default();
+        icons::install_font(&ctx);
+        let mut state = State::default();
+        let mut attrs = BTreeMap::new();
+        attrs.insert("userCertificate;binary".into(), vec![vec![0x30, 0x03, 0x02, 0x01, 0x00]]);
+        let entry = Entry {
+            dn: "cn=cert,dc=example,dc=org".into(),
+            attrs,
+        };
+        let mut actions = Vec::new();
+        let mut paint = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        attribute_value(
+                            ui,
+                            &mut state,
+                            ValueCtx {
+                                entry: &entry,
+                                name: "userCertificate;binary",
+                                index: 0,
+                                value: &entry.attrs["userCertificate;binary"][0],
+                                busy: false,
+                            },
+                            &mut actions,
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        // No pointer movement: the button must still paint (hover gate removed).
+        let mut pos = None;
+        for _ in 0..3 {
+            let output = paint(Vec::new());
+            pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| shape_text_pos(&shape.shape, "View certificate"))
+                .or(pos);
+        }
+        let pos = pos.expect("View certificate button visible without hover");
+        for pressed in [true, false] {
+            paint(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::OpenCertificate { attribute, index }
+                    if attribute == "userCertificate;binary" && *index == 0
+            )),
+            "primary click on View certificate must emit OpenCertificate without a pre-hover gate"
+        );
+    }
+
+    #[test]
+    fn certificate_row_secondary_click_opens_context_menu_actions() {
+        let ctx = egui::Context::default();
+        icons::install_font(&ctx);
+        let mut state = State::default();
+        let bytes = vec![0x30, 0x03, 0x02, 0x01, 0x00];
+        let mut attrs = BTreeMap::new();
+        attrs.insert("userCertificate".into(), vec![bytes.clone()]);
+        let entry = Entry {
+            dn: "cn=cert,dc=example,dc=org".into(),
+            attrs,
+        };
+        let mut actions = Vec::new();
+        let mut paint = |events: Vec<egui::Event>| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        attribute_value(
+                            ui,
+                            &mut state,
+                            ValueCtx {
+                                entry: &entry,
+                                name: "userCertificate",
+                                index: 0,
+                                value: &bytes,
+                                busy: false,
+                            },
+                            &mut actions,
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let mut row_pos = None;
+        for _ in 0..3 {
+            let output = paint(Vec::new());
+            row_pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| shape_text_pos(&shape.shape, "Value 1 of 1"))
+                .or(row_pos);
+        }
+        let row_pos = row_pos.expect("certificate value row label");
+        // Right-click the row label to open the container context menu.
+        paint(vec![
+            egui::Event::PointerMoved(row_pos),
+            egui::Event::PointerButton {
+                pos: row_pos,
+                pressed: true,
+                button: egui::PointerButton::Secondary,
+                modifiers: Default::default(),
+            },
+        ]);
+        paint(vec![
+            egui::Event::PointerMoved(row_pos),
+            egui::Event::PointerButton {
+                pos: row_pos,
+                pressed: false,
+                button: egui::PointerButton::Secondary,
+                modifiers: Default::default(),
+            },
+        ]);
+        let mut menu_pos = None;
+        for _ in 0..4 {
+            let output = paint(vec![egui::Event::PointerMoved(row_pos)]);
+            menu_pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| shape_text_pos(&shape.shape, "Copy value"))
+                .or(menu_pos);
+        }
+        let menu_pos = menu_pos.expect("certificate row context menu with Copy value");
+        paint(vec![
+            egui::Event::PointerMoved(menu_pos),
+            egui::Event::PointerButton {
+                pos: menu_pos,
+                pressed: true,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            },
+        ]);
+        paint(vec![
+            egui::Event::PointerMoved(menu_pos),
+            egui::Event::PointerButton {
+                pos: menu_pos,
+                pressed: false,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            },
+        ]);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::CopyText(_))),
+            "context menu Copy value must emit CopyText after secondary-click on the cert row"
         );
     }
 
