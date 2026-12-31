@@ -19,6 +19,7 @@ pub mod page_cache;
 pub mod paging;
 pub mod password_hash;
 pub mod profiles;
+pub mod report;
 pub mod schema;
 pub mod schema_export;
 pub mod schema_parser;

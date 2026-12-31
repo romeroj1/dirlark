@@ -222,6 +222,7 @@ impl Workspace {
     }
 
     pub(super) fn close_parked_tab(&mut self, id: uuid::Uuid) {
+        self.report_modal = None;
         if let Some(idx) = self.connection_tabs.iter().position(|t| t.id == id) {
             let tab = self.connection_tabs.remove(idx);
             drop(tab); // Worker drop ends the thread / disconnects.
@@ -303,6 +304,7 @@ impl Workspace {
         self.parsed_schema = Default::default();
         self.sidebar = Default::default();
         self.entry_inspector = Default::default();
+        self.report_modal = None;
         self.batch_modal = None;
         self.diff_modal = None;
         self.connection_details_open = true;
@@ -362,6 +364,7 @@ impl Workspace {
         std::mem::swap(&mut self.export_dialog, &mut parked.export_dialog);
         std::mem::swap(&mut self.audit, &mut parked.audit);
         std::mem::swap(&mut self.certificate_viewer, &mut parked.certificate_viewer);
+        self.report_modal = None;
         self.batch_modal = None;
         self.diff_modal = None;
         self.ldif_diagnostics.clear();

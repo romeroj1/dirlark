@@ -10,6 +10,7 @@ pub enum Command {
     CopyEntry,
     Search,
     Schema,
+    DirectoryReport,
     Ldif,
     Batch,
     Compare,
@@ -29,6 +30,11 @@ pub struct CommandEntry {
 }
 
 pub const COMMANDS: &[CommandEntry] = &[
+    CommandEntry {
+        command: Command::DirectoryReport,
+        label: "Directory Report",
+        shortcut: Some(shortcuts::DIRECTORY_REPORT),
+    },
     CommandEntry {
         command: Command::NewEntry,
         label: "New Entry...",

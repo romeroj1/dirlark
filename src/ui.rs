@@ -14,6 +14,7 @@ mod icons;
 mod ldif_modal;
 mod output;
 mod profile_io;
+mod report_modal;
 mod saved_items;
 mod schema_modal;
 mod shortcuts;
@@ -254,6 +255,7 @@ pub struct Workspace {
     preview: bool,
     destructive_confirmed: bool,
     batch_modal: Option<batch_modal::State>,
+    report_modal: Option<report_modal::State>,
     diff_modal: Option<diff_modal::State>,
     profile_io_modal: Option<profile_io::State>,
     /// Parked connection tabs (active session stays on `Workspace` fields).
@@ -316,6 +318,7 @@ impl Workspace {
                 self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
                 self.tab = 0;
             }
+            command_palette::Command::DirectoryReport => self.open_report(),
             command_palette::Command::Schema => self.schema_modal_open = true,
             command_palette::Command::Ldif => self.ldif_modal_open = true,
             command_palette::Command::Batch => self.open_batch_modal(),
@@ -727,6 +730,7 @@ impl Workspace {
             preview: false,
             destructive_confirmed: false,
             batch_modal: None,
+            report_modal: None,
             diff_modal: None,
             profile_io_modal: None,
             connection_tabs: Vec::new(),
@@ -782,6 +786,7 @@ impl Workspace {
             || self.certificate_viewer.is_some()
             || self.preview
             || self.tls_panel_open
+            || self.report_modal.is_some()
             || self.batch_modal.is_some()
             || self.diff_modal.is_some()
             || self.profile_io_modal.is_some()
@@ -789,6 +794,9 @@ impl Workspace {
 
     /// Close the topmost overlay. Returns true when Esc was consumed.
     fn close_top_overlay(&mut self) -> bool {
+        if self.report_modal.take().is_some() {
+            return true;
+        }
         if self.export_dialog.take().is_some() {
             return true;
         }
@@ -1018,6 +1026,7 @@ impl Workspace {
         );
     }
     fn clear_data(&mut self) {
+        self.report_modal = None;
         if let Some(token) = self.draft_read_cancel.take() {
             token.store(true, Ordering::Release);
         }
@@ -1469,6 +1478,7 @@ impl Workspace {
         ));
     }
     fn disconnect(&mut self) {
+        self.report_modal = None;
         if !self.connected || self.busy {
             return;
         }
@@ -4076,6 +4086,9 @@ impl Workspace {
             self.sidebar.set_mode(sidebar_view::SidebarMode::Search);
             self.tab = 0;
         }
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::DIRECTORY_REPORT)) {
+            self.open_report();
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&shortcuts::SCHEMA)) {
             self.schema_modal_open = true;
         }
@@ -4337,6 +4350,16 @@ impl Workspace {
                                     .clicked()
                                 {
                                     self.open_batch_modal();
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        self.connected && !self.busy,
+                                        egui::Button::new("Directory Report…"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_report();
                                     ui.close();
                                 }
                                 if ui
@@ -4678,6 +4701,7 @@ impl Workspace {
                 }
             });
         self.preview_window(&ctx);
+        self.report_window(&ctx);
         self.batch_modal_window(&ctx);
         self.diff_modal_window(&ctx);
         self.profile_io_window(&ctx);
