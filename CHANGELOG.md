@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0-alpha.17 - prepared
+
+Adds Tools → Directory Report & cross-tab replication parity, full workbench settings export/import (`dirlark.settings` v1 with local `.json` file I/O), and scrubbed public release preparation tooling. See [alpha.17 notes](docs/releases/0.1.0-alpha.17.md) for release limits and signing status.
+
+- Directory Report (`Cmd/Ctrl+4`): RootDSE/TLS health, `contextCSN`/SID lag, `cn=Monitor` LMDB storage (`KB`/`MB`/`GB`) & counters, `cn=config` indexes/limits/redacted `olcSyncRepl` topology, bounded OneLevel OU counts, `ppolicy` defaults, Markdown export, and side-by-side cross-tab parity (#71).
+- Full Settings Export/Import: export/import workbench preferences alongside profiles, saved searches, and bookmarks with local `.json` file I/O, scrollable JSON editor, and strict credential omission (#70).
+- Added `tools/release_prepare_public.py` for scrubbed public release preparation (#69).
+
 ## 0.1.0-alpha.16 - prepared
 
 Major feature and UI/UX release implementing Directory Studio parity (entry lifecycle, schema browser, batch ops, entry/subtree diff, LDIF/DSML v2, ACL viewer, multi-connection tabs, main-pane search results table, unified Save export modal) plus Dependabot updates (#48–#52). See [alpha.16 notes](docs/releases/0.1.0-alpha.16.md) for release limits and signing status.
