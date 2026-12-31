@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-alpha.19 - prepared
+
+UI reliability release fixing the **View certificate** button and right-click context menus in the Entry inspector, and relocating the updater notice pill to the bottom status bar. See [alpha.19 notes](docs/releases/0.1.0-alpha.19.md) for release limits and signing status.
+
+- Entry inspector (`#78`): always render the **View certificate** button (no hover flicker) and enable `Sense::click()` on certificate, attribute name, and credential rows so right-click context menus open reliably.
+- Status bar (`#79`): move the updater notice pill into the bottom status bar with compact labels so top-bar controls stay anchored and unclipped at `920×600`.
+
 ## 0.1.0-alpha.18 - prepared
 
 Large-directory performance and release-script UX release: defaults tree/unsorted browsing to RFC 2696 Forward paging, adds first-page VLV limit fallback (`rc=3`/`4`/`11`/`51`), bounds cancel cleanup with connection recycle, switches quick-search away from `subany` full scans, and improves `release_prepare_public.py` / `release_sign_local.py` ergonomics. See [alpha.18 notes](docs/releases/0.1.0-alpha.18.md) for release limits and signing status.
