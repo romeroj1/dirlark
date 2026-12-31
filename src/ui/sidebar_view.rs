@@ -1,7 +1,6 @@
 //! Rex-style sidebar for Prototype 1: icon header, Browse|Search mode, pill tree/results,
 //! and a bottom-pinned filter. Self-contained so the shell branch can own top bar / drawers.
 use super::{icons, theme};
-use crate::model::Entry;
 use eframe::egui;
 use std::collections::BTreeSet;
 
@@ -124,7 +123,7 @@ pub struct Data<'a> {
     pub search_attrs: &'a mut String,
     /// Alias / referral / admin request controls for the next search.
     pub request_policy: &'a mut crate::controls::RequestPolicy,
-    pub search_results: &'a [Entry],
+    pub search_result_count: usize,
     pub search_has_more: bool,
     pub search_warning: Option<&'a str>,
     pub filter_error: Option<&'a str>,
@@ -276,14 +275,19 @@ fn browse_body(
     actions: &mut Vec<Action>,
 ) {
     let filter = state.tree_filter.trim().to_ascii_lowercase();
-    let mut rows: Vec<Row> = data
-        .browse_rows
-        .iter()
-        .filter(|row| row_matches(row, &filter))
-        .cloned()
-        .collect();
+    let mut rows: std::borrow::Cow<'_, [Row]> = if filter.is_empty() {
+        std::borrow::Cow::Borrowed(data.browse_rows)
+    } else {
+        std::borrow::Cow::Owned(
+            data.browse_rows
+                .iter()
+                .filter(|row| row_matches(row, &filter))
+                .cloned()
+                .collect(),
+        )
+    };
     if state.layout == ListLayout::Flat {
-        rows = flatten_rows(&rows);
+        rows = std::borrow::Cow::Owned(flatten_rows(&rows));
     }
 
     let selected = data.selected_dn.map(str::to_string);
@@ -544,14 +548,14 @@ fn search_body_inner(
     // Keyboard Up/Down/Enter for search results lives in `search_results_main`
     // (main pane). Do not drive an invisible focus list here.
 
-    if !data.search_results.is_empty() {
+    if data.search_result_count != 0 {
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.small(
                 egui::RichText::new(format!(
                     "{} result{} shown in main pane",
-                    data.search_results.len(),
-                    if data.search_results.len() == 1 {
+                    data.search_result_count,
+                    if data.search_result_count == 1 {
                         ""
                     } else {
                         "s"
@@ -1267,7 +1271,7 @@ mod tests {
                         page_size: &mut page_size,
                         search_attrs: &mut search_attrs,
                         request_policy: &mut request_policy,
-                        search_results: &[],
+                        search_result_count: 0,
                         search_has_more: false,
                         search_warning: None,
                         filter_error: None,

@@ -33,13 +33,26 @@ pub struct Cached {
 pub struct PageCache {
     queries: BTreeMap<Key, Cached>,
     clock: u64,
+    pages_generation: u64,
 }
 impl PageCache {
+    /// Changes only when rows/query metadata change; LRU touches do not invalidate UI rows.
+    pub fn generation(&self) -> u64 {
+        self.pages_generation
+    }
+    pub fn entry_count(&self, key: &Key) -> usize {
+        self.queries
+            .get(key)
+            .map(|q| q.windows.values().map(|w| w.entries.len()).sum())
+            .unwrap_or(0)
+    }
+
     pub fn get(&self, key: &Key) -> Option<&Cached> {
         self.queries.get(key)
     }
     pub fn invalidate(&mut self, key: &Key, message: String) {
         if let Some(q) = self.queries.get_mut(key) {
+            self.pages_generation += 1;
             q.next = None;
             q.warning = Some(message);
         }
@@ -48,9 +61,14 @@ impl PageCache {
         self.queries.contains_key(key)
     }
     pub fn remove(&mut self, key: &Key) -> Option<Cursor> {
-        self.queries.remove(key).and_then(|q| q.next)
+        let removed = self.queries.remove(key);
+        if removed.is_some() {
+            self.pages_generation += 1;
+        }
+        removed.and_then(|q| q.next)
     }
     pub fn clear(&mut self) {
+        self.pages_generation += 1;
         self.queries.clear();
     }
     pub fn keys(&self) -> impl Iterator<Item = &Key> {
@@ -92,6 +110,7 @@ impl PageCache {
         page: Page,
         reset: bool,
     ) -> Vec<Cursor> {
+        self.pages_generation += 1;
         self.clock += 1;
         let mut release = vec![];
         let bytes = page.entries.iter().map(entry_bytes).sum();
@@ -218,5 +237,25 @@ mod tests {
         assert_eq!(cache.entries(&Key::Search).len(), 1);
         assert_eq!(cache.get(&Key::Search).unwrap().total, None);
         assert_eq!(cache.get(&Key::Search).unwrap().size, 50);
+    }
+    #[test]
+    fn generation_tracks_row_metadata_changes_and_not_lru_touches() {
+        let mut cache = PageCache::default();
+        let mut generation = cache.generation();
+        cache.insert(Key::Search, query(), 25, page(1, 10), true);
+        assert!(cache.generation() > generation);
+        generation = cache.generation();
+        assert_eq!(cache.entry_count(&Key::Search), 1);
+        cache.touch(&Key::Search, 1);
+        assert_eq!(cache.generation(), generation);
+        cache.invalidate(&Key::Search, "incomplete".into());
+        assert!(cache.generation() > generation);
+        generation = cache.generation();
+        cache.remove(&Key::Search);
+        assert!(cache.generation() > generation);
+        generation = cache.generation();
+        assert_eq!(cache.entry_count(&Key::Search), 0);
+        cache.clear();
+        assert!(cache.generation() > generation);
     }
 }

@@ -53,11 +53,14 @@ impl Query {
         if !(25..=500).contains(&size) || self.scope > 2 {
             return Err("Choose a page size from 25 to 500 and a valid scope".into());
         }
-        if !crate::model::valid_attribute(&self.sort) || self.sort.len() > 128 {
+        if (!self.sort.is_empty() && !crate::model::valid_attribute(&self.sort))
+            || self.sort.len() > 128
+        {
             return Err("Choose a valid sort attribute".into());
         }
         if !self.ordering_rule.is_empty()
-            && (self.ordering_rule.len() > 128
+            && (self.sort.is_empty()
+                || self.ordering_rule.len() > 128
                 || !self.ordering_rule.contains('.')
                 || self
                     .ordering_rule

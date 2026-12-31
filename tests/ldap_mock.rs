@@ -141,12 +141,19 @@ type RequestControlWire = (String, bool);
 /// (protocolOp tag, op body, request controls).
 type WriteOperation = (u8, Vec<u8>, Vec<RequestControlWire>);
 type BindControlList = Vec<RequestControlWire>;
+#[derive(Clone)]
+struct SearchRequest {
+    base: String,
+    attrs: Vec<String>,
+    controls: Vec<String>,
+}
 struct Mock {
     profile: Profile,
     _ca: tempfile::NamedTempFile,
     task: tokio::task::JoinHandle<()>,
     operations: Arc<Mutex<Vec<u8>>>,
     searches: Arc<Mutex<Vec<(String, u32)>>>,
+    search_requests: Arc<Mutex<Vec<SearchRequest>>>,
     report_full: Arc<AtomicBool>,
     writes: Arc<Mutex<Vec<WriteOperation>>>,
     binds: Arc<Mutex<Vec<Bind>>>,
@@ -210,6 +217,8 @@ impl Mock {
         let buffered_task = buffered_tails.clone();
         let report_full = Arc::new(AtomicBool::new(false));
         let report_full_peer = report_full.clone();
+        let search_requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded_requests = search_requests.clone();
         let searches = Arc::new(Mutex::new(Vec::new()));
         let recorded_searches = searches.clone();
         let snapshot_reads = Arc::new(AtomicUsize::new(0));
@@ -219,6 +228,7 @@ impl Mock {
                 let acceptor = acceptor.clone();
                 let snapshot_reads = snapshot_reads.clone();
                 let recorded_searches = recorded_searches.clone();
+                let recorded_requests = recorded_requests.clone();
                 let report_full = report_full_peer.clone();
                 let seen = seen.clone();
                 let seen_writes = seen_writes.clone();
@@ -280,7 +290,10 @@ impl Mock {
                                 .lock()
                                 .unwrap()
                                 .push((b[1].1.clone(), b[2].1.clone()));
-                            seen_bind_controls.lock().unwrap().push(request_controls);
+                            seen_bind_controls
+                                .lock()
+                                .unwrap()
+                                .push(request_controls.clone());
                         }
                         let mut oversized = false;
                         let mut fragmented = false;
@@ -292,6 +305,17 @@ impl Mock {
                             0x63 => {
                                 let parts = fields(data);
                                 let base = String::from_utf8_lossy(&parts[0].1);
+                                recorded_requests.lock().unwrap().push(SearchRequest {
+                                    base: base.to_string(),
+                                    attrs: fields(&parts[7].1)
+                                        .into_iter()
+                                        .map(|(_, value)| String::from_utf8(value).unwrap())
+                                        .collect(),
+                                    controls: request_controls
+                                        .iter()
+                                        .map(|(oid, _)| oid.clone())
+                                        .collect(),
+                                });
                                 recorded_searches
                                     .lock()
                                     .unwrap()
@@ -419,6 +443,17 @@ impl Mock {
                                     };
                                     let page = find(paging::PAGED);
                                     let vlv = find(paging::VLV);
+                                    if base == "dc=million-forward-children" {
+                                        assert_eq!(uint(&parts[1].1), 1);
+                                        assert!(page.is_some());
+                                        assert!(vlv.is_none());
+                                        assert!(find(paging::SORT).is_none());
+                                        let attrs: Vec<_> = fields(&parts[7].1)
+                                            .into_iter()
+                                            .map(|(_, raw)| String::from_utf8(raw).unwrap())
+                                            .collect();
+                                        assert_eq!(attrs, ["hasSubordinates", "objectClass"]);
+                                    }
                                     let mut response_controls = vec![];
                                     let (offset, size) = if let Some(page) = page {
                                         let inner = fields(&page);
@@ -441,8 +476,17 @@ impl Mock {
                                         (offset, size)
                                     } else if let Some(vlv) = vlv {
                                         assert!(find(paging::SORT).is_some());
-                                        if base == "dc=million-fallback" {
-                                            stream.write_all(&result(id, 0x65, 12)).await.unwrap();
+                                        if base == "dc=million-fallback"
+                                            || base.starts_with("dc=million-declined-")
+                                        {
+                                            let code = base
+                                                .strip_prefix("dc=million-declined-")
+                                                .and_then(|n| n.parse().ok())
+                                                .unwrap_or(12);
+                                            stream
+                                                .write_all(&result(id, 0x65, code))
+                                                .await
+                                                .unwrap();
                                             stream.flush().await.unwrap();
                                             continue;
                                         }
@@ -709,6 +753,7 @@ impl Mock {
             task,
             operations,
             searches,
+            search_requests,
             report_full,
             writes,
             binds,
@@ -2197,4 +2242,87 @@ fn directory_report_collects_operator_sections_without_exporting_passwords() {
         );
         client.disconnect().await;
     });
+}
+
+#[test]
+fn explicitly_sorted_first_page_limits_fall_back_to_forward_paging() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        for code in [3, 4, 11, 51] {
+            let query = scale_query(&format!("dc=million-declined-{code}"));
+            let page = client
+                .page(&query, 25, None, None, &AtomicBool::new(false))
+                .await
+                .unwrap();
+            assert_eq!(page.mode, Mode::Forward);
+            assert_eq!(page.entries.len(), 25);
+            assert!(page.next.is_some());
+            assert!(page.total.is_none());
+            assert!(page.warning.as_deref().unwrap().contains("forward-only"));
+            let requests: Vec<_> = server
+                .search_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.base == query.base)
+                .cloned()
+                .collect();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].controls.contains(&paging::SORT.into()));
+            assert!(requests[0].controls.contains(&paging::VLV.into()));
+            assert!(requests[1].controls.contains(&paging::PAGED.into()));
+            assert!(!requests[1].controls.contains(&paging::SORT.into()));
+        }
+    });
+}
+#[test]
+fn default_search_and_child_projection_use_forward_paging_without_sort() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        for children in [false, true] {
+            let mut query = scale_query(if children {
+                "dc=million-forward-children"
+            } else {
+                "dc=million-forward"
+            });
+            query.sort.clear();
+            if children {
+                query.scope = 1;
+                query.attrs = vec!["hasSubordinates".into(), "objectClass".into()];
+            }
+            let page = client
+                .page(&query, 25, None, None, &AtomicBool::new(false))
+                .await
+                .unwrap();
+            assert_eq!(page.mode, Mode::Forward);
+            assert!(page.total.is_none());
+            assert_eq!(page.entries.len(), 25);
+            let request = server
+                .search_requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone();
+            assert!(request.controls.contains(&paging::PAGED.into()));
+            assert!(!request.controls.contains(&paging::VLV.into()));
+            assert!(!request.controls.contains(&paging::SORT.into()));
+            if children {
+                assert_eq!(request.attrs, ["hasSubordinates", "objectClass"]);
+            }
+        }
+    });
+}
+#[test]
+fn quick_search_uses_exact_short_and_prefix_long_filters() {
+    use dirlark::model::smart_filter;
+    assert_eq!(smart_filter("ab").unwrap(), "(|(uid=ab)(cn=ab)(mail=ab))");
+    assert_eq!(smart_filter("éé").unwrap(), "(|(uid=éé)(cn=éé)(mail=éé))");
+    assert_eq!(
+        smart_filter("abc").unwrap(),
+        "(|(uid=abc*)(cn=abc*)(mail=abc*))"
+    );
+    assert_eq!(smart_filter("(cn=*abc*)").unwrap(), "(cn=*abc*)");
 }

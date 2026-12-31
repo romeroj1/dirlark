@@ -17,6 +17,23 @@ use std::{
 use zeroize::Zeroizing;
 
 pub const TIMEOUT: Duration = Duration::from_secs(15);
+const CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+pub const CONNECTION_RESET: &str =
+    "LDAP connection closed after bounded cleanup; reconnect to continue";
+
+/// Never let local stream cleanup hold the sequential worker indefinitely.
+async fn abandon_search<'a, S, A>(
+    stream: &mut ldap3::SearchStream<'a, S, A>,
+    id: ldap3::RequestId,
+) -> bool
+where
+    S: AsRef<str> + Send + Sync + 'a,
+    A: AsRef<[S]> + Send + Sync + 'a,
+{
+    let abandoned = tokio::time::timeout(CLEANUP_TIMEOUT, stream.ldap_handle().abandon(id)).await;
+    let finished = tokio::time::timeout(CLEANUP_TIMEOUT, stream.finish()).await;
+    matches!(abandoned, Ok(Ok(()))) && finished.is_ok()
+}
 fn network_error(_: impl std::fmt::Display) -> String {
     "LDAP operation failed; verify TLS trust, hostname, connectivity and access rights".into()
 }
@@ -234,6 +251,7 @@ pub struct Directory {
     connection: uuid::Uuid,
     capabilities: Option<Capabilities>,
     policy: crate::controls::RequestPolicy,
+    usable: bool,
 }
 impl Drop for Directory {
     fn drop(&mut self) {
@@ -303,6 +321,7 @@ impl Directory {
             connection: uuid::Uuid::new_v4(),
             capabilities: None,
             policy: profile.request_policy,
+            usable: true,
         };
         let bind_controls = crate::controls::build_controls(&directory.policy.bind_kinds());
         let result = directory
@@ -325,6 +344,9 @@ impl Directory {
         filter: &str,
         attrs: Vec<String>,
     ) -> Result<Vec<Entry>, String> {
+        if !self.usable {
+            return Err(CONNECTION_RESET.into());
+        }
         let mut stream = self
             .ldap
             .with_timeout(TIMEOUT)
@@ -368,8 +390,7 @@ impl Directory {
         let entries = match collected {
             Ok(entries) => entries,
             Err(error) => {
-                let _ = stream.ldap_handle().abandon(id).await;
-                let _ = stream.finish().await;
+                self.usable &= abandon_search(&mut stream, id).await;
                 return Err(error);
             }
         };
@@ -417,6 +438,9 @@ impl Directory {
         seek: Option<u32>,
         cancelled: &AtomicBool,
     ) -> Result<Page, String> {
+        if !self.usable {
+            return Err(CONNECTION_RESET.into());
+        }
         query.validate(size)?;
         if cancelled.load(Ordering::Acquire) {
             return Err("Search cancelled; restart to continue".into());
@@ -429,13 +453,15 @@ impl Directory {
             );
         }
         let caps = self.capabilities().await?;
-        let mut mode = cursor.map(|c| c.mode).unwrap_or(if caps.vlv {
-            Mode::Vlv
-        } else if caps.paged {
-            Mode::Forward
-        } else {
-            Mode::Limited
-        });
+        let mut mode = cursor
+            .map(|c| c.mode)
+            .unwrap_or(if caps.vlv && !query.sort.is_empty() {
+                Mode::Vlv
+            } else if caps.paged {
+                Mode::Forward
+            } else {
+                Mode::Limited
+            });
         if seek.is_some() && mode != Mode::Vlv {
             return Err(
                 "This server supports forward-only paging; restart to revisit evicted rows".into(),
@@ -503,6 +529,7 @@ impl Directory {
             let declined_vlv = mode == Mode::Vlv
                 && (control_declined
                     || matches!(result.rc, 12 | 18 | 53 | 60 | 76)
+                    || (cursor.is_none() && matches!(result.rc, 3 | 4 | 11 | 51))
                     || (result.rc == 0
                         && (value(paging::VLV_RESPONSE).is_none()
                             || value(paging::SORT_RESPONSE).is_none()
@@ -664,15 +691,15 @@ impl Directory {
                 Ok((entries, result))
             }
             Err(error) => {
-                let _ = stream.ldap_handle().with_timeout(TIMEOUT).abandon(id).await;
-                let _ = stream.finish().await;
+                self.usable &= abandon_search(&mut stream, id).await;
                 Err(error)
             }
         }
     }
     /// Release an idle RFC 2696 sequence. VLV contexts are server-managed.
     pub async fn close_cursor(&mut self, cursor: Cursor) {
-        if cursor.connection == self.connection
+        if self.usable
+            && cursor.connection == self.connection
             && cursor.mode == Mode::Forward
             && !cursor.cookie.is_empty()
         {
@@ -816,8 +843,7 @@ impl Directory {
         let entries = match collected {
             Ok(entries) => entries,
             Err(error) => {
-                let _ = stream.ldap_handle().abandon(id).await;
-                let _ = stream.finish().await;
+                self.usable &= abandon_search(&mut stream, id).await;
                 return Err(error);
             }
         };
@@ -1168,6 +1194,8 @@ pub enum Response {
     Connected(Vec<String>, crate::tls_observer::Capture),
     ConnectFailed(String, crate::tls_observer::Capture),
     Disconnected,
+    /// The original outcome is retained (including partial-write counts).
+    ConnectionReset(Box<Response>),
     Page(crate::page_cache::Key, Query, u16, Box<Page>, bool),
     Closed,
     Read(Entry),
@@ -1238,9 +1266,13 @@ impl Worker {
                         ctx.request_repaint();
                         continue;
                     }
-                    let result = execute(&mut directory, request)
+                    let mut result = execute(&mut directory, request)
                         .await
                         .unwrap_or_else(Response::Error);
+                    if directory.as_ref().is_some_and(|d| !d.usable) {
+                        drop(directory.take()); // Drop aborts the wedged LDAP driver; do not await Unbind.
+                        result = Response::ConnectionReset(Box::new(result));
+                    }
                     if result_tx.send((generation, result)).is_err() {
                         break;
                     }
@@ -1296,6 +1328,9 @@ async fn execute(directory: &mut Option<Directory>, request: Request) -> Result<
             if let Some(d) = directory {
                 for cursor in cursors {
                     d.close_cursor(cursor).await;
+                    if !d.usable {
+                        break;
+                    }
                 }
             }
             Ok(Response::Closed)
@@ -1339,7 +1374,11 @@ async fn execute(directory: &mut Option<Directory>, request: Request) -> Result<
             })
         }
         other => {
-            let d = directory.as_mut().ok_or("Connect to a directory first")?;
+            let Some(d) = directory.as_mut() else {
+                return Ok(Response::ConnectionReset(Box::new(Response::Error(
+                    CONNECTION_RESET.into(),
+                ))));
+            };
             match other {
                 Request::Page {
                     key,
@@ -1353,6 +1392,9 @@ async fn execute(directory: &mut Option<Directory>, request: Request) -> Result<
                 } => {
                     for cursor in release {
                         d.close_cursor(cursor).await;
+                        if !d.usable {
+                            break;
+                        }
                     }
                     let page = d
                         .page(&query, size, cursor.as_deref(), seek, &cancelled)
