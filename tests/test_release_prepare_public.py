@@ -156,6 +156,17 @@ class ReleasePreparePublic(unittest.TestCase):
         self.assertNotIn('DIRLARK_ALLOW_FORGEJO_CI', env)
         self.assertEqual(env['PATH'], '/bin')
 
+    def test_assert_no_lab_leaks_ignores_trailing_newline_after_record_sep(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def fake_run(cmd, **kwargs):
+                if cmd[:2] == ['git', 'ls-files']:
+                    return Result(0, '', '')
+                if cmd[:2] == ['git', 'log']:
+                    return Result(0, 'a' * 40 + '\x1fclean commit\x1e\n', '')
+                raise AssertionError(f'unexpected cmd: {cmd}')
+            prepare.assert_no_lab_leaks(root, run=fake_run)
+
 
 if __name__ == '__main__':
     unittest.main()
