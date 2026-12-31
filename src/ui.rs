@@ -4359,16 +4359,20 @@ impl Workspace {
                             }
                             ui.menu_button(icons::Icon::CaretDown.text("Profiles"), |ui| {
                                 if ui
-                                    .button("Import profiles")
-                                    .on_hover_text("Paste profile JSON (ldaps only; no passwords)")
+                                    .button("Import settings…")
+                                    .on_hover_text(
+                                        "Load settings JSON (profiles + preferences; no passwords)",
+                                    )
                                     .clicked()
                                 {
                                     self.open_profile_import();
                                     ui.close();
                                 }
                                 if ui
-                                    .button("Export profiles")
-                                    .on_hover_text("Export connection profiles (no passwords)")
+                                    .button("Export settings…")
+                                    .on_hover_text(
+                                        "Export profiles and workbench preferences (no passwords)",
+                                    )
                                     .clicked()
                                 {
                                     self.open_profile_export();
@@ -6886,15 +6890,18 @@ mod tests {
         w.profiles[0].password_saved = true;
         w.open_profile_export();
         let state = w.profile_io_modal.as_ref().unwrap();
-        assert!(state.text.contains("dirlark.profiles"));
+        assert!(state.text.contains("dirlark.settings"));
+        assert!(state.text.contains("\"preferences\""));
         assert!(!state.text.to_ascii_lowercase().contains("\"password\":"));
         assert!(
             state.text.contains("\"password_saved\": false")
                 || state.text.contains("\"password_saved\":false")
         );
-        let imported = crate::profiles::import_profiles_json(&state.text).unwrap();
-        assert!(!imported[0].password_saved);
-        assert_eq!(imported[0].saved_searches.len(), 1);
+        let imported = crate::profiles::import_settings_json(&state.text).unwrap();
+        assert!(imported.passwords_omitted);
+        assert!(imported.preferences.is_some());
+        assert!(!imported.profiles[0].password_saved);
+        assert_eq!(imported.profiles[0].saved_searches.len(), 1);
     }
 
     #[test]

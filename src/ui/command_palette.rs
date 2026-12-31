@@ -76,12 +76,12 @@ pub const COMMANDS: &[CommandEntry] = &[
     },
     CommandEntry {
         command: Command::ImportProfiles,
-        label: "Import profiles",
+        label: "Import settings…",
         shortcut: None,
     },
     CommandEntry {
         command: Command::ExportProfiles,
-        label: "Export profiles",
+        label: "Export settings…",
         shortcut: None,
     },
     CommandEntry {
