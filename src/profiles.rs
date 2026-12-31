@@ -252,9 +252,90 @@ pub struct ProfileExportBundle {
     pub profiles: Vec<Profile>,
 }
 
+/// Workbench preferences carried beside profiles in a settings export.
+/// Session passwords and OS keychain secrets are never part of this block.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbenchPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_size: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_attrs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_log_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_search_results_in_main: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_collapsed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_layout: Option<String>,
+}
+
+impl WorkbenchPreferences {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(theme) = &self.theme
+            && theme != "dark"
+            && theme != "light"
+        {
+            return Err(format!("Unsupported theme preference '{theme}'"));
+        }
+        if let Some(size) = self.page_size
+            && !(25..=500).contains(&size)
+        {
+            return Err("page_size must be between 25 and 500".into());
+        }
+        if let Some(attrs) = &self.default_attrs
+            && attrs.len() > 4 * 1024
+        {
+            return Err("default_attrs exceeds size limit".into());
+        }
+        if let Some(mode) = &self.sidebar_mode
+            && mode != "browse"
+            && mode != "search"
+        {
+            return Err(format!("Unsupported sidebar_mode '{mode}'"));
+        }
+        if let Some(layout) = &self.sidebar_layout
+            && layout != "tree"
+            && layout != "flat"
+        {
+            return Err(format!("Unsupported sidebar_layout '{layout}'"));
+        }
+        Ok(())
+    }
+}
+
+/// Full settings bundle: profiles (searches/bookmarks) plus optional workbench preferences.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsExportBundle {
+    pub format: String,
+    pub version: u32,
+    pub profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferences: Option<WorkbenchPreferences>,
+}
+
+/// Result of importing a settings or legacy profiles JSON document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedSettings {
+    pub profiles: Vec<Profile>,
+    pub preferences: Option<WorkbenchPreferences>,
+    /// Always true for successful imports: secrets are never present in the payload.
+    pub passwords_omitted: bool,
+}
+
 pub const PROFILE_EXPORT_FORMAT: &str = "dirlark.profiles";
 pub const PROFILE_EXPORT_VERSION: u32 = 1;
+pub const SETTINGS_EXPORT_FORMAT: &str = "dirlark.settings";
+pub const SETTINGS_EXPORT_VERSION: u32 = 1;
 pub const PROFILE_EXPORT_MAX_BYTES: usize = 1024 * 1024;
+pub const SETTINGS_CREDENTIALS_WARNING: &str =
+    "Passwords are never imported; re-enter credentials and save to the OS keychain if needed";
 
 /// Reject saved-search filters that name credential attributes (same policy as UI save).
 pub fn reject_sensitive_saved_searches(profile: &Profile) -> Result<(), String> {
@@ -269,11 +350,10 @@ pub fn reject_sensitive_saved_searches(profile: &Profile) -> Result<(), String> 
     Ok(())
 }
 
-/// Serialize profiles for export. Forces `password_saved=false` so imports never imply secrets.
-pub fn export_profiles_json(
+fn profiles_for_export(
     profiles: &[Profile],
     include_saved_items: bool,
-) -> Result<String, String> {
+) -> Result<Vec<Profile>, String> {
     let mut exported = Vec::with_capacity(profiles.len());
     for profile in profiles {
         profile.validate()?;
@@ -286,16 +366,10 @@ pub fn export_profiles_json(
         }
         exported.push(p);
     }
-    let bundle = ProfileExportBundle {
-        format: PROFILE_EXPORT_FORMAT.into(),
-        version: PROFILE_EXPORT_VERSION,
-        profiles: exported,
-    };
-    let text =
-        serde_json::to_string_pretty(&bundle).map_err(|_| "Cannot serialize profile export")?;
-    if text.len() > PROFILE_EXPORT_MAX_BYTES {
-        return Err("Profile export exceeds size limit".into());
-    }
+    Ok(exported)
+}
+
+fn refuse_password_fields(text: &str) -> Result<(), String> {
     if text.to_ascii_lowercase().contains("password")
         && text
             .lines()
@@ -303,34 +377,24 @@ pub fn export_profiles_json(
     {
         return Err("Refusing to export: unexpected password field".into());
     }
+    Ok(())
+}
+
+fn finalize_export_text(text: String, kind: &str) -> Result<String, String> {
+    if text.len() > PROFILE_EXPORT_MAX_BYTES {
+        return Err(format!("{kind} export exceeds size limit"));
+    }
+    refuse_password_fields(&text)?;
     Ok(text)
 }
 
-/// Parse and validate an exported profile JSON bundle. Rejects non-`ldaps://` endpoints.
-pub fn import_profiles_json(text: &str) -> Result<Vec<Profile>, String> {
-    if text.len() > PROFILE_EXPORT_MAX_BYTES {
-        return Err("Profile import exceeds size limit".into());
-    }
-    let bundle: ProfileExportBundle = serde_json::from_str(text)
-        .map_err(|_| "Profile import JSON is invalid or uses an unsupported shape".to_string())?;
-    if bundle.format != PROFILE_EXPORT_FORMAT {
-        return Err(format!(
-            "Unsupported profile export format '{}'",
-            bundle.format
-        ));
-    }
-    if bundle.version == 0 || bundle.version > PROFILE_EXPORT_VERSION {
-        return Err(format!(
-            "Unsupported profile export version {}",
-            bundle.version
-        ));
-    }
-    if bundle.profiles.len() > 256 {
+fn validate_imported_profiles(profiles: Vec<Profile>) -> Result<Vec<Profile>, String> {
+    if profiles.len() > 256 {
         return Err("Profile import exceeds 256 profiles".into());
     }
-    let mut out = Vec::with_capacity(bundle.profiles.len());
+    let mut out = Vec::with_capacity(profiles.len());
     let mut seen = std::collections::BTreeSet::new();
-    for mut profile in bundle.profiles {
+    for mut profile in profiles {
         profile.password_saved = false;
         profile.validate()?;
         reject_sensitive_saved_searches(&profile)?;
@@ -348,6 +412,101 @@ pub fn import_profiles_json(text: &str) -> Result<Vec<Profile>, String> {
         out.push(profile);
     }
     Ok(out)
+}
+
+/// Serialize profiles for export. Forces `password_saved=false` so imports never imply secrets.
+pub fn export_profiles_json(
+    profiles: &[Profile],
+    include_saved_items: bool,
+) -> Result<String, String> {
+    let bundle = ProfileExportBundle {
+        format: PROFILE_EXPORT_FORMAT.into(),
+        version: PROFILE_EXPORT_VERSION,
+        profiles: profiles_for_export(profiles, include_saved_items)?,
+    };
+    let text =
+        serde_json::to_string_pretty(&bundle).map_err(|_| "Cannot serialize profile export")?;
+    finalize_export_text(text, "Profile")
+}
+
+/// Serialize full settings (profiles + workbench preferences). Never includes secrets.
+pub fn export_settings_json(
+    profiles: &[Profile],
+    preferences: &WorkbenchPreferences,
+    include_saved_items: bool,
+) -> Result<String, String> {
+    preferences.validate()?;
+    let bundle = SettingsExportBundle {
+        format: SETTINGS_EXPORT_FORMAT.into(),
+        version: SETTINGS_EXPORT_VERSION,
+        profiles: profiles_for_export(profiles, include_saved_items)?,
+        preferences: Some(preferences.clone()),
+    };
+    let text =
+        serde_json::to_string_pretty(&bundle).map_err(|_| "Cannot serialize settings export")?;
+    finalize_export_text(text, "Settings")
+}
+
+/// Parse and validate an exported profile JSON bundle. Rejects non-`ldaps://` endpoints.
+pub fn import_profiles_json(text: &str) -> Result<Vec<Profile>, String> {
+    Ok(import_settings_json(text)?.profiles)
+}
+
+/// Parse settings JSON (`dirlark.settings`) or legacy profile JSON (`dirlark.profiles`).
+pub fn import_settings_json(text: &str) -> Result<ImportedSettings, String> {
+    if text.len() > PROFILE_EXPORT_MAX_BYTES {
+        return Err("Settings import exceeds size limit".into());
+    }
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|_| "Settings import JSON is invalid or uses an unsupported shape".to_string())?;
+    let format = value.get("format").and_then(|v| v.as_str()).unwrap_or("");
+    match format {
+        SETTINGS_EXPORT_FORMAT => {
+            let bundle: SettingsExportBundle = serde_json::from_value(value).map_err(|_| {
+                "Settings import JSON is invalid or uses an unsupported shape".to_string()
+            })?;
+            if bundle.version == 0 || bundle.version > SETTINGS_EXPORT_VERSION {
+                return Err(format!(
+                    "Unsupported settings export version {}",
+                    bundle.version
+                ));
+            }
+            if let Some(prefs) = &bundle.preferences {
+                prefs.validate()?;
+            }
+            Ok(ImportedSettings {
+                profiles: validate_imported_profiles(bundle.profiles)?,
+                preferences: bundle.preferences,
+                passwords_omitted: true,
+            })
+        }
+        PROFILE_EXPORT_FORMAT => {
+            let bundle: ProfileExportBundle = serde_json::from_value(value).map_err(|_| {
+                "Profile import JSON is invalid or uses an unsupported shape".to_string()
+            })?;
+            if bundle.version == 0 || bundle.version > PROFILE_EXPORT_VERSION {
+                return Err(format!(
+                    "Unsupported profile export version {}",
+                    bundle.version
+                ));
+            }
+            Ok(ImportedSettings {
+                profiles: validate_imported_profiles(bundle.profiles)?,
+                preferences: None,
+                passwords_omitted: true,
+            })
+        }
+        other => Err(format!("Unsupported settings export format '{other}'")),
+    }
+}
+
+/// Read a local settings/profile JSON file with size and UTF-8 checks.
+pub fn read_settings_file(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|_| "Cannot read settings file; check the path")?;
+    if bytes.len() > PROFILE_EXPORT_MAX_BYTES {
+        return Err("Settings file exceeds size limit".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "Settings file is not valid UTF-8".into())
 }
 
 /// Merge imported profiles into `existing` by id (replace) or append. Never copies secrets.
@@ -687,6 +846,111 @@ mod tests {
             export_profiles_json(&[profile], true).is_err(),
             "credential filter must be rejected on export"
         );
+    }
+
+    #[test]
+    fn settings_export_import_round_trip_includes_preferences_without_secrets() {
+        let profile = Profile {
+            name: "Lab".into(),
+            endpoint: "ldaps://directory.example.org:636".into(),
+            bind_dn: "uid=alice,dc=example,dc=org".into(),
+            password_saved: true,
+            saved_searches: vec![crate::model::SavedSearch {
+                name: "people".into(),
+                base: "ou=people,dc=example,dc=org".into(),
+                filter: "(uid=*)".into(),
+                attrs: "cn,mail".into(),
+                scope: 2,
+                policy: Default::default(),
+            }],
+            bookmarks: vec!["ou=people,dc=example,dc=org".into()],
+            ..Profile::default()
+        };
+        let preferences = WorkbenchPreferences {
+            theme: Some("dark".into()),
+            page_size: Some(150),
+            default_attrs: Some("cn,mail".into()),
+            operation_log_open: Some(true),
+            show_search_results_in_main: Some(true),
+            sidebar_collapsed: Some(false),
+            sidebar_mode: Some("search".into()),
+            sidebar_layout: Some("flat".into()),
+        };
+        let json =
+            export_settings_json(std::slice::from_ref(&profile), &preferences, true).unwrap();
+        assert!(json.contains(SETTINGS_EXPORT_FORMAT));
+        assert!(json.contains("\"page_size\": 150") || json.contains("\"page_size\":150"));
+        assert!(!json.to_ascii_lowercase().contains("\"password\":"));
+        assert!(
+            json.contains("\"password_saved\": false") || json.contains("\"password_saved\":false")
+        );
+        let imported = import_settings_json(&json).unwrap();
+        assert!(imported.passwords_omitted);
+        assert_eq!(imported.profiles.len(), 1);
+        assert!(!imported.profiles[0].password_saved);
+        assert_eq!(imported.profiles[0].saved_searches.len(), 1);
+        assert_eq!(imported.profiles[0].bookmarks.len(), 1);
+        assert_eq!(imported.preferences.as_ref(), Some(&preferences));
+    }
+
+    #[test]
+    fn settings_import_accepts_legacy_profile_bundle() {
+        let profile = Profile {
+            name: "Legacy".into(),
+            endpoint: "ldaps://directory.example.org:636".into(),
+            ..Profile::default()
+        };
+        let legacy = export_profiles_json(std::slice::from_ref(&profile), true).unwrap();
+        assert!(legacy.contains(PROFILE_EXPORT_FORMAT));
+        let imported = import_settings_json(&legacy).unwrap();
+        assert!(imported.preferences.is_none());
+        assert_eq!(imported.profiles.len(), 1);
+        assert_eq!(imported.profiles[0].name, "Legacy");
+        assert!(imported.passwords_omitted);
+    }
+
+    #[test]
+    fn settings_import_rejects_bad_preferences_and_password_field() {
+        let valid = export_settings_json(
+            &[Profile::default()],
+            &WorkbenchPreferences {
+                theme: Some("dark".into()),
+                page_size: Some(100),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        json["preferences"]["page_size"] = 10.into();
+        assert!(
+            import_settings_json(&json.to_string())
+                .unwrap_err()
+                .contains("page_size")
+        );
+        json = serde_json::from_str(&valid).unwrap();
+        json["profiles"][0]["password"] = "synthetic-only".into();
+        assert!(import_settings_json(&json.to_string()).is_err());
+    }
+
+    #[test]
+    fn read_settings_file_enforces_size_and_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dirlark-settings.json");
+        let json = export_settings_json(
+            &[Profile::default()],
+            &WorkbenchPreferences {
+                theme: Some("light".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        fs::write(&path, &json).unwrap();
+        assert_eq!(read_settings_file(&path).unwrap(), json);
+        let huge = dir.path().join("huge.json");
+        fs::write(&huge, "x".repeat(PROFILE_EXPORT_MAX_BYTES + 1)).unwrap();
+        assert!(read_settings_file(&huge).is_err());
     }
 
     #[test]
