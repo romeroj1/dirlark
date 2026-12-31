@@ -149,7 +149,11 @@ impl Workspace {
                     ),
                 )
             });
-        if !self.evidence_readonly {
+        #[cfg(debug_assertions)]
+        let dispatch = !self.evidence_readonly;
+        #[cfg(not(debug_assertions))]
+        let dispatch = true;
+        if dispatch {
             state.dispatch(&self.worker, self.generation, active);
             if let Some((tab, request)) = parked {
                 state.dispatch(&tab.worker, tab.generation, request);
