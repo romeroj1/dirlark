@@ -1,5 +1,5 @@
 //! Per-tab report replies never consume browsing responses or parked-tab queues.
-use super::{Workspace, saved_items::ExportDialog, theme};
+use super::{Workspace, icons::Icon, saved_items::ExportDialog, theme};
 use crate::{
     directory::{Request, Worker},
     report::{self, Reply, Report},
@@ -168,6 +168,7 @@ impl Workspace {
         let mut close = false;
         let mut refresh = false;
         let mut save = false;
+        let mut copy = false;
         let mut right = state.right;
         let ready = state.pending.is_empty()
             && state.errors.is_empty()
@@ -175,74 +176,65 @@ impl Workspace {
             && state.right.is_none_or(|id| state.reports.contains_key(&id));
         let response = egui::Modal::new(egui::Id::unique("directory-report")).show(ctx, |ui| {
             ui.set_width(theme::clamp_modal_width(ctx, 1040.0));
+            ui.set_max_height((ctx.content_rect().height() - 80.0).max(240.0));
             close |= theme::modal_header(ui, "Directory Report");
-            ui.label("Read-only, bounded snapshots. Visibility depends on LDAP permissions. Refresh to collect again.");
+            let p = theme::colors(ui);
+            let left = state.reports.get(&state.left);
+            let other = state.right.and_then(|id| state.reports.get(&id));
+            let timestamp = left.map(|r| observed_at(r.observed_at)).unwrap_or_else(|| "Collecting snapshot".into());
+            ui.label(egui::RichText::new(format!("{timestamp} · Read-only, bounded snapshots · Visibility depends on LDAP permissions")).small().color(p.muted));
+            ui.add_space(6.0);
+            let sections: BTreeMap<_, _> = left.into_iter().chain(other).flat_map(|r| r.sections.iter()).map(|s| (s.key, s.title)).collect();
             ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt("report-peer").selected_text(right.and_then(|id| self.connection_tabs.iter().find(|t| t.id == id)).map(|t| t.title.as_str()).unwrap_or("Single server")).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut right, None, "Single server");
-                    for tab in self.connection_tabs.iter().filter(|t| t.connected && !t.busy) { ui.selectable_value(&mut right, Some(tab.id), &tab.title); }
-                });
+                egui::ComboBox::from_id_salt("report-peer")
+                    .selected_text(right.and_then(|id| self.connection_tabs.iter().find(|t| t.id == id)).map(|t| t.title.as_str()).unwrap_or("Single server"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut right, None, "Single server");
+                        for tab in self.connection_tabs.iter().filter(|t| t.connected && !t.busy) {
+                            ui.selectable_value(&mut right, Some(tab.id), &tab.title);
+                        }
+                    });
+                egui::ComboBox::from_id_salt("report-section")
+                    .selected_text(sections.get(state.filter.as_str()).copied().unwrap_or("All sections"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.filter, String::new(), "All sections");
+                        for (key, title) in &sections { ui.selectable_value(&mut state.filter, (*key).into(), *title); }
+                    });
                 refresh |= ui.add_enabled(!self.busy, egui::Button::new("Refresh")).clicked();
-                if ui.add_enabled(ready, egui::Button::new("Copy as Markdown")).clicked() { ctx.copy_text(state.markdown()); }
-                save |= ui.add_enabled(ready, egui::Button::new("Save report…")).clicked();
+                if ui.add_enabled(ready, egui::Button::new(Icon::Copy.text("Copy as Markdown"))).clicked() {
+                    copy = true;
+                }
+                save |= theme::primary(ui, "Save report…", ready).clicked();
                 if state.right.is_some() { ui.checkbox(&mut state.differences, "Differences only"); }
             });
-            egui::ComboBox::from_id_salt("report-section").selected_text(if state.filter.is_empty() { "All sections" } else { &state.filter }).show_ui(ui, |ui| {
-                ui.selectable_value(&mut state.filter, String::new(), "All sections");
-                if let Some(report) = state.reports.get(&state.left) { for section in &report.sections { ui.selectable_value(&mut state.filter, section.key.into(), section.title); } }
-            });
-            if !state.pending.is_empty() { ui.horizontal(|ui| { ui.spinner(); ui.label("Collecting independently bounded sections…"); }); ctx.request_repaint_after(std::time::Duration::from_millis(100)); }
-            for error in state.errors.values() { ui.colored_label(theme::colors(ui).error, error); }
-            egui::ScrollArea::both().max_height((ctx.content_rect().height() - 240.0).max(120.0)).show(ui, |ui| {
-                if let Some(left) = state.reports.get(&state.left) {
-                    if let Some(other) = state.right.and_then(|id| state.reports.get(&id)) {
-                        ui.label(format!("{} ↔ {}", left.label, other.label));
-                        ui.small("Independent snapshots; CSN timestamp deltas include clock skew. Counts cover immediate children only.");
-                        egui::Grid::new("report-parity").striped(true).max_col_width(280.0).show(ui, |ui| {
-                            for label in ["Section / Item", "Left", "Right", "Assessment"] { ui.strong(label); } ui.end_row();
-                            for row in report::parity(left, other).into_iter().filter(|r| (!state.differences || r.changed) && (state.filter.is_empty() || state.filter == r.section)) {
-                                ui.colored_label(
-                                    if row.changed { theme::colors(ui).warning } else { theme::colors(ui).text },
-                                    format!("{} / {}", row.section, row.label),
-                                );
-                                ui.label(row.left);
-                                ui.label(row.right);
-                                ui.label(row.detail);
-                                ui.end_row();
-                            }
-                        });
+            if !state.pending.is_empty() {
+                ui.horizontal(|ui| { ui.spinner(); ui.label(egui::RichText::new("Collecting independently bounded sections…").small().color(p.muted)); });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            for error in state.errors.values() { ui.colored_label(p.error, error); }
+            ui.separator();
+            egui::ScrollArea::both().auto_shrink([false, false]).max_height((ctx.content_rect().height() - 220.0).max(120.0)).show(ui, |ui| {
+                ui.set_min_width(880.0);
+                if let Some(left) = left {
+                    if let Some(other) = other {
+                        parity_view(ui, left, other, &state.filter, state.differences);
                     } else {
                         ui.heading(&left.label);
-                        ui.horizontal_wrapped(|ui| {
-                            for (key, label) in [("tls", "TLS health"), ("replication", "Replication"), ("storage", "LMDB storage"), ("indexes", "Indexes")] {
-                                egui::Frame::group(ui.style()).show(ui, |ui| {
-                                    ui.strong(label);
-                                    if let Some(section) = left.section(key) {
-                                        let value = section.rows.iter().find(|row| row.key.ends_with(":percent") || row.key.ends_with(":expiry"));
-                                        ui.label(value.map(|row| row.value.clone()).unwrap_or_else(|| format!("{} · {} rows", section.state.label(), section.rows.len())));
-                                    } else { ui.label("Not collected"); }
-                                });
-                            }
-                        });
-
+                        ui.add_space(8.0);
+                        summary_strip(ui, left);
+                        ui.add_space(10.0);
                         for section in left.sections.iter().filter(|s| state.filter.is_empty() || state.filter == s.key) {
-                            egui::CollapsingHeader::new(format!("{} · {}", section.title, section.state.label())).id_salt(section.key).default_open(true).show(ui, |ui| {
-                                for note in &section.notes { ui.small(note); }
-                                egui::Grid::new(section.key).striped(true).max_col_width(650.0).show(ui, |ui| {
-                                    for row in &section.rows {
-                                        ui.label(&row.label);
-                                        let color = match row.tone { report::Tone::Normal => theme::colors(ui).text, report::Tone::Warning => theme::colors(ui).warning, report::Tone::Critical => theme::colors(ui).error };
-                                        ui.colored_label(color, &row.value); ui.end_row();
-                                    }
-                                });
-                            });
+                            section_card(ui, section);
+                            ui.add_space(6.0);
                         }
                     }
                 }
             });
-            if ui.button("Close").clicked() { close = true; }
         });
         close |= response.should_close();
+        if copy {
+            ctx.copy_text(state.markdown());
+        }
         if save {
             self.export_dialog = Some(ExportDialog::new(
                 state.markdown(),
@@ -262,6 +254,393 @@ impl Workspace {
         }
     }
 }
+fn observed_at(seconds: i64) -> String {
+    match x509_parser::time::ASN1Time::from_timestamp(seconds) {
+        Ok(stamp) => {
+            let t = stamp.to_datetime();
+            format!(
+                "Observed {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                t.year(),
+                u8::from(t.month()),
+                t.day(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            )
+        }
+        Err(_) => "Observation time unavailable".into(),
+    }
+}
+
+fn tone_color(p: theme::Palette, tone: report::Tone) -> egui::Color32 {
+    match tone {
+        report::Tone::Normal => p.text,
+        report::Tone::Warning => p.warning,
+        report::Tone::Critical => p.error,
+    }
+}
+
+fn pill(ui: &mut egui::Ui, label: &str, color: egui::Color32, fill: egui::Color32) {
+    let p = theme::colors(ui);
+    let border = if color == p.muted { p.border } else { color };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0, border))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(label).small().color(color));
+        });
+}
+
+fn status_pill(ui: &mut egui::Ui, state: &report::State, tone: report::Tone) {
+    let p = theme::colors(ui);
+    let (label, color, fill) = match state {
+        report::State::Available => (
+            "Available".into(),
+            if tone == report::Tone::Normal {
+                p.accent
+            } else {
+                tone_color(p, tone)
+            },
+            if tone == report::Tone::Normal {
+                p.selection
+            } else {
+                p.surface
+            },
+        ),
+        report::State::Partial => ("Partial".into(), p.warning, p.surface),
+        report::State::Restricted(rc) => (format!("Restricted (rc={rc})"), p.error, p.surface),
+        report::State::Error => ("Unavailable".into(), p.error, p.surface),
+        report::State::Unsupported => ("Not visible".into(), p.muted, p.background),
+    };
+    pill(ui, &label, color, fill);
+}
+
+fn card(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::colors(ui).surface)
+        .stroke(theme::panel_stroke(ui))
+        .corner_radius(8)
+        .inner_margin(10)
+}
+
+fn unavailable_reason(state: &report::State) -> String {
+    match state {
+        report::State::Restricted(rc) => format!("Access restricted (rc={rc})"),
+        report::State::Unsupported => "Not visible / not configured".into(),
+        report::State::Error => "Collection unavailable".into(),
+        report::State::Partial => "Incomplete snapshot".into(),
+        report::State::Available => "No visible values".into(),
+    }
+}
+
+fn summary_strip(ui: &mut egui::Ui, report: &Report) {
+    ui.columns(4, |columns| {
+        for (column, (key, label)) in columns.iter_mut().zip([
+            ("tls", "TLS health"),
+            ("replication", "Replication"),
+            ("storage", "LMDB storage"),
+            ("indexes", "Indexes"),
+        ]) {
+            let p = theme::colors(column);
+            let width = column.available_width();
+            card(column).show(column, |ui| {
+                ui.set_width((width - 22.0).max(0.0));
+                ui.set_min_height(112.0);
+                let section = report.section(key);
+                let state = section
+                    .map(|s| &s.state)
+                    .unwrap_or(&report::State::Unsupported);
+                let tone = section
+                    .map(|s| {
+                        s.rows
+                            .iter()
+                            .map(|r| r.tone)
+                            .max_by_key(|tone| match tone {
+                                report::Tone::Normal => 0,
+                                report::Tone::Warning => 1,
+                                report::Tone::Critical => 2,
+                            })
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| {
+                        ui.strong(label);
+                    },
+                    |ui| status_pill(ui, state, tone),
+                );
+                ui.add_space(10.0);
+                if matches!(
+                    state,
+                    report::State::Restricted(_)
+                        | report::State::Unsupported
+                        | report::State::Error
+                ) {
+                    ui.label(egui::RichText::new(unavailable_reason(state)).color(p.muted));
+                    return;
+                }
+                let Some(section) = section.filter(|s| !s.rows.is_empty()) else {
+                    ui.label(egui::RichText::new(unavailable_reason(state)).color(p.muted));
+                    return;
+                };
+                let metric = section.rows.iter().find(|row| {
+                    if key == "tls" {
+                        row.key.ends_with(":expiry")
+                    } else {
+                        row.key.ends_with(":percent")
+                    }
+                });
+                if let Some(row) = metric {
+                    ui.label(
+                        egui::RichText::new(&row.value)
+                            .strong()
+                            .color(tone_color(p, row.tone)),
+                    );
+                    if key == "storage" {
+                        if let Some(percent) = row
+                            .value
+                            .strip_suffix('%')
+                            .and_then(|value| value.parse::<f32>().ok())
+                            .filter(|n| n.is_finite())
+                        {
+                            let color = if percent >= 85.0 {
+                                p.error
+                            } else if percent >= 70.0 {
+                                p.warning
+                            } else {
+                                p.accent
+                            };
+                            ui.add(
+                                egui::ProgressBar::new((percent / 100.0).clamp(0.0, 1.0))
+                                    .desired_height(6.0)
+                                    .fill(color),
+                            );
+                        }
+                        let backend = row.key.strip_suffix(":percent").unwrap_or("");
+                        let value = |name| {
+                            section
+                                .rows
+                                .iter()
+                                .find(|r| r.key == format!("{backend}:{name}"))
+                                .map(|r| r.value.as_str())
+                                .unwrap_or("Unknown")
+                        };
+                        if value("Used") != "Unknown" || value("Max") != "Unknown" {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} / {} bytes used / max",
+                                    value("Used"),
+                                    value("Max")
+                                ))
+                                .small()
+                                .color(p.muted),
+                            );
+                        }
+                    }
+                } else if matches!(key, "replication" | "indexes") {
+                    let count = section.rows.len();
+                    let noun = if key == "replication" {
+                        if count == 1 {
+                            "contextCSN"
+                        } else {
+                            "contextCSNs"
+                        }
+                    } else if count == 1 {
+                        "indexed attr"
+                    } else {
+                        "indexed attrs"
+                    };
+                    ui.label(egui::RichText::new(format!("{count} {noun}")).strong());
+                } else {
+                    ui.label(egui::RichText::new("Metric not visible").color(p.muted));
+                }
+                if key == "tls" {
+                    for row in section
+                        .rows
+                        .iter()
+                        .filter(|r| matches!(r.key.as_str(), "protocol" | "trust"))
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&row.value).small().color(p.muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&row.value);
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn grid_value(ui: &mut egui::Ui, width: f32, text: egui::RichText) {
+    let height = ui.text_style_height(&egui::TextStyle::Body);
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.add(egui::Label::new(text).wrap());
+        },
+    );
+}
+
+fn section_card(ui: &mut egui::Ui, section: &report::Section) {
+    let p = theme::colors(ui);
+    card(ui).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        let id = ui.make_persistent_id(("report-section-card", section.key));
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            id,
+            section.state == report::State::Available || !section.rows.is_empty(),
+        );
+        let header = ui.horizontal(|ui| {
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    let icon = if state.is_open() {
+                        Icon::CaretDown
+                    } else {
+                        Icon::CaretRight
+                    };
+                    if ui
+                        .small_button(icon.text(""))
+                        .on_hover_text("Expand / collapse section")
+                        .clicked()
+                    {
+                        state.toggle(ui);
+                    }
+                    if ui
+                        .add(
+                            egui::Label::new(egui::RichText::new(section.title).strong())
+                                .sense(egui::Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        state.toggle(ui);
+                    }
+                    if !section.rows.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("· {}", section.rows.len()))
+                                .small()
+                                .color(p.muted),
+                        );
+                    }
+                },
+                |ui| status_pill(ui, &section.state, report::Tone::Normal),
+            );
+        });
+        state.show_body_indented(&header.response, ui, |ui| {
+            ui.add_space(6.0);
+            for note in &section.notes {
+                ui.label(egui::RichText::new(note).small().color(p.muted));
+            }
+            if !section.notes.is_empty() && !section.rows.is_empty() {
+                ui.add_space(8.0);
+            }
+            let value_width = (ui.available_width() - 256.0).max(240.0);
+            egui::Grid::new(("report-values", section.key))
+                .num_columns(2)
+                .min_col_width(240.0)
+                .max_col_width(value_width)
+                .spacing([16.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for row in &section.rows {
+                        grid_value(ui, 240.0, egui::RichText::new(&row.label).color(p.muted));
+                        grid_value(
+                            ui,
+                            value_width,
+                            egui::RichText::new(&row.value)
+                                .monospace()
+                                .color(tone_color(p, row.tone)),
+                        );
+                        ui.end_row();
+                    }
+                });
+        });
+    });
+}
+
+fn parity_view(ui: &mut egui::Ui, left: &Report, right: &Report, filter: &str, differences: bool) {
+    let p = theme::colors(ui);
+    let rows = report::parity(left, right);
+    let changed = rows.iter().filter(|r| r.changed).count();
+    card(ui).fill(p.background).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&left.label); ui.label("vs"); ui.strong(&right.label);
+            pill(ui, &if changed == 0 { "In sync".into() } else { format!("{changed} differences") }, if changed == 0 { p.accent } else { p.warning }, p.surface);
+        });
+        ui.label(egui::RichText::new("Independent snapshots; CSN timestamp deltas include clock skew. Equal CSNs do not prove content equality. Counts cover immediate children only.").small().color(p.muted));
+    });
+    let mut groups: BTreeMap<&str, Vec<&report::ParityRow>> = BTreeMap::new();
+    for row in rows
+        .iter()
+        .filter(|r| (!differences || r.changed) && (filter.is_empty() || filter == r.section))
+    {
+        groups.entry(&row.section).or_default().push(row);
+    }
+    if groups.is_empty() {
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new("No differences observed across visible sections.").color(p.muted),
+        );
+    }
+    for (key, rows) in groups {
+        ui.add_space(6.0);
+        card(ui).show(ui, |ui| {
+            ui.strong(
+                left.section(key)
+                    .or_else(|| right.section(key))
+                    .map(|s| s.title)
+                    .unwrap_or("Section"),
+            );
+            ui.add_space(8.0);
+            let width = ((ui.available_width() - 48.0) / 4.0).max(180.0);
+            egui::Grid::new(("report-parity", key))
+                .num_columns(4)
+                .min_col_width(width)
+                .max_col_width(width)
+                .spacing([16.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for title in ["Item", "Left", "Right", "Assessment"] {
+                        ui.strong(title);
+                    }
+                    ui.end_row();
+                    for row in rows {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&row.label).color(p.muted))
+                                .wrap()
+                                .halign(egui::Align::Min),
+                        );
+                        ui.add(egui::Label::new(egui::RichText::new(&row.left).monospace()).wrap());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&row.right).monospace()).wrap(),
+                        );
+                        let incomplete = row.detail.to_ascii_lowercase().contains("visibility");
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&row.detail).color(
+                                if row.changed && !incomplete {
+                                    p.warning
+                                } else {
+                                    p.muted
+                                },
+                            ))
+                            .wrap(),
+                        );
+                        ui.end_row();
+                    }
+                });
+        });
+    }
+}
+
 #[cfg(debug_assertions)]
 pub(super) fn evidence(left: Uuid) -> State {
     let mut state = State::new(left, None);
