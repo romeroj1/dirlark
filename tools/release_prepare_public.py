@@ -140,7 +140,10 @@ def assert_no_lab_leaks(root: Path, run=default_run) -> None:
     log = run(['git', 'log', '--format=%H%x1f%B%x1e'], cwd=root, check=False)
     if log.returncode != 0:
         raise PrepareError(log.stderr or 'git log failed')
-    for record in filter(None, (log.stdout or '').split('\x1e')):
+    for record in (log.stdout or '').split('\x1e'):
+        record = record.strip('\r\n')
+        if not record:
+            continue
         sha, body = record.split('\x1f', 1)
         _scan_text(f'commit {sha[:12]} message', body, found)
     if found:
