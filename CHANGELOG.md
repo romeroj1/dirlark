@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.0-alpha.18 - prepared
+
+Large-directory performance and release-script UX release: defaults tree/unsorted browsing to RFC 2696 Forward paging, adds first-page VLV limit fallback (`rc=3`/`4`/`11`/`51`), bounds cancel cleanup with connection recycle, switches quick-search away from `subany` full scans, and improves `release_prepare_public.py` / `release_sign_local.py` ergonomics. See [alpha.18 notes](docs/releases/0.1.0-alpha.18.md) for release limits and signing status.
+
+- Large-directory performance (`#76`): Forward paging default for tree/unsorted queries, automatic VLV → Forward fallback on first-page server limits, 500 ms bounded abandon/finish cleanup with connection recycle, `hasSubordinates` + `smart_filter` exact/prefix rewrite, and `PageCache`-generation row caching.
+- Release script UX (`#75`): auto-fetch published tags into the calling checkout in `release_prepare_public.py` and clean up failed pre-check work dirs in `release_sign_local.py`.
+
 ## 0.1.0-alpha.17 - prepared
 
 Adds Tools → Directory Report & cross-tab replication parity, full workbench settings export/import (`dirlark.settings` v1 with local `.json` file I/O), and scrubbed public release preparation tooling. See [alpha.17 notes](docs/releases/0.1.0-alpha.17.md) for release limits and signing status.
