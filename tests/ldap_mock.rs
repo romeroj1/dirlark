@@ -147,6 +147,7 @@ struct Mock {
     task: tokio::task::JoinHandle<()>,
     operations: Arc<Mutex<Vec<u8>>>,
     searches: Arc<Mutex<Vec<(String, u32)>>>,
+    report_full: Arc<AtomicBool>,
     writes: Arc<Mutex<Vec<WriteOperation>>>,
     binds: Arc<Mutex<Vec<Bind>>>,
     bind_controls: Arc<Mutex<Vec<BindControlList>>>,
@@ -207,6 +208,8 @@ impl Mock {
         let generated_task = generated.clone();
         let buffered_tails = Arc::new(AtomicUsize::new(0));
         let buffered_task = buffered_tails.clone();
+        let report_full = Arc::new(AtomicBool::new(false));
+        let report_full_peer = report_full.clone();
         let searches = Arc::new(Mutex::new(Vec::new()));
         let recorded_searches = searches.clone();
         let snapshot_reads = Arc::new(AtomicUsize::new(0));
@@ -216,6 +219,7 @@ impl Mock {
                 let acceptor = acceptor.clone();
                 let snapshot_reads = snapshot_reads.clone();
                 let recorded_searches = recorded_searches.clone();
+                let report_full = report_full_peer.clone();
                 let seen = seen.clone();
                 let seen_writes = seen_writes.clone();
                 let seen_binds = seen_binds.clone();
@@ -292,6 +296,109 @@ impl Mock {
                                     .lock()
                                     .unwrap()
                                     .push((base.to_string(), uint(&parts[2].1)));
+                                if report_full.load(Ordering::Relaxed) && !base.is_empty() {
+                                    assert_eq!(uint(&parts[2].1), 0);
+                                    assert!(uint(&parts[3].1) <= 256);
+                                    assert!(uint(&parts[4].1) <= 5);
+                                    let entries = match base.as_ref() {
+                                        "cn=Monitor" => entry(
+                                            id,
+                                            "cn=Database 1,cn=Monitor",
+                                            &[
+                                                ("namingContexts", &["dc=example"]),
+                                                ("olmMDBPagesUsed", &["90"]),
+                                                ("olmMDBPagesFree", &["5"]),
+                                                ("olmMDBPagesMax", &["100"]),
+                                                ("olmMDBEntries", &["25"]),
+                                                ("monitorCounter", &["12"]),
+                                                ("monitorOpInitiated", &["10"]),
+                                                ("monitorOpCompleted", &["9"]),
+                                                ("monitoredInfo", &["4"]),
+                                                ("monitorTimestamp", &["20240101000000Z"]),
+                                            ],
+                                        ),
+                                        "cn=config" => entry(
+                                            id,
+                                            "olcDatabase={1}mdb,cn=config",
+                                            &[
+                                                ("olcSuffix", &["dc=example"]),
+                                                ("olcDbIndex", &["cn,uid eq,pres"]),
+                                                (
+                                                    "olcSyncRepl",
+                                                    &[
+                                                        "rid=001 provider=ldaps://directory.example.org credentials=synthetic-hidden-value type=refreshAndPersist",
+                                                    ],
+                                                ),
+                                                (
+                                                    "olcServerID",
+                                                    &["{0}1 ldaps://directory.example.org"],
+                                                ),
+                                                ("olcMirrorMode", &["TRUE"]),
+                                                ("olcSizeLimit", &["500"]),
+                                                ("olcTimeLimit", &["10"]),
+                                                ("olcPPolicyDefault", &["cn=default,dc=example"]),
+                                            ],
+                                        ),
+                                        "cn=default,dc=example" => entry(
+                                            id,
+                                            &base,
+                                            &[
+                                                ("pwdMinLength", &["14"]),
+                                                ("pwdLockout", &["TRUE"]),
+                                                ("userPassword", &["synthetic-hidden-value"]),
+                                                ("pwdHistory", &["synthetic-hidden-value"]),
+                                            ],
+                                        ),
+                                        "dc=example" if uint(&parts[1].1) == 1 => {
+                                            assert_eq!(uint(&parts[3].1), 100);
+                                            entry(
+                                                id,
+                                                "ou=People,dc=example",
+                                                &[("numSubordinates", &["42"])],
+                                            )
+                                        }
+                                        "dc=example" => entry(
+                                            id,
+                                            &base,
+                                            &[
+                                                (
+                                                    "contextCSN",
+                                                    &[
+                                                        "20240101000000.000000Z#000000#001#000000",
+                                                        "20240101000001.500000Z#000000#002#000000",
+                                                    ],
+                                                ),
+                                                ("numSubordinates", &["3"]),
+                                            ],
+                                        ),
+                                        _ => Vec::new(),
+                                    };
+                                    stream
+                                        .write_all(&[entries, result(id, 0x65, 0)].concat())
+                                        .await
+                                        .unwrap();
+                                    stream.flush().await.unwrap();
+                                    continue;
+                                }
+                                if base == "cn=Monitor" || base == "cn=config" {
+                                    assert_eq!(
+                                        uint(&parts[2].1),
+                                        0,
+                                        "Reports must not dereference aliases"
+                                    );
+                                    assert!(uint(&parts[3].1) <= 256);
+                                    assert!(uint(&parts[4].1) <= 5);
+                                    stream
+                                        .write_all(&result(
+                                            id,
+                                            0x65,
+                                            if base == "cn=Monitor" { 50 } else { 32 },
+                                        ))
+                                        .await
+                                        .unwrap();
+                                    stream.flush().await.unwrap();
+                                    continue;
+                                }
                                 if base == "dc=slow" {
                                     continue;
                                 }
@@ -602,6 +709,7 @@ impl Mock {
             task,
             operations,
             searches,
+            report_full,
             writes,
             binds,
             bind_controls,
@@ -1938,5 +2046,155 @@ fn secops_controls_dispatch_by_operation_on_the_wire() {
             "modify must not carry TreeDelete: {:?}",
             modify.2
         );
+    });
+}
+
+#[test]
+fn directory_report_keeps_usable_sections_when_monitor_and_config_are_restricted() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        let (mut client, capture) = Directory::connect_observed(&server.profile, "")
+            .await
+            .unwrap();
+        let (sender, _) = std::sync::mpsc::channel();
+        let request = dirlark::report::Request {
+            request_id: uuid::Uuid::new_v4(),
+            tab_id: uuid::Uuid::new_v4(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            reply: sender,
+            label: "directory.example.org".into(),
+            tls: Some(capture),
+            contexts: vec!["dc=example".into()],
+            schema_counts: Some((12, 24)),
+        };
+        let report = client.directory_report(&request).await;
+        use dirlark::report::State;
+        assert_eq!(report.section("identity").unwrap().state, State::Available);
+        assert_eq!(report.section("tls").unwrap().state, State::Available);
+        assert!(
+            report
+                .section("tls")
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.key.ends_with(":expiry"))
+        );
+        assert_eq!(
+            report.section("storage").unwrap().state,
+            State::Restricted(50)
+        );
+        assert_eq!(report.section("indexes").unwrap().state, State::Unsupported);
+        assert_eq!(report.section("policy").unwrap().state, State::Unsupported);
+        assert!(
+            report
+                .section("schema")
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.value == "24")
+        );
+        assert!(report.markdown().contains("ACL rc=50"));
+        let before = server.operations.lock().unwrap().len();
+        request.cancelled.store(true, Ordering::Relaxed);
+        let cancelled = client.directory_report(&request).await;
+        assert_eq!(
+            server.operations.lock().unwrap().len(),
+            before,
+            "Cancelled reports must issue no LDAP reads"
+        );
+        assert_eq!(cancelled.section("identity").unwrap().state, State::Error);
+
+        assert!(
+            server
+                .operations
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| matches!(op, 0x60 | 0x63))
+        );
+        client.disconnect().await;
+    });
+}
+
+#[test]
+fn directory_report_collects_operator_sections_without_exporting_passwords() {
+    runtime().block_on(async {
+        let server = Mock::start("localhost", false).await;
+        server.report_full.store(true, Ordering::Relaxed);
+        let mut client = Directory::connect(&server.profile, "").await.unwrap();
+        let (sender, _) = std::sync::mpsc::channel();
+        let request = dirlark::report::Request {
+            request_id: uuid::Uuid::new_v4(),
+            tab_id: uuid::Uuid::new_v4(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            reply: sender,
+            label: "directory.example.org".into(),
+            tls: None,
+            contexts: vec![],
+            schema_counts: None,
+        };
+        let report = client.directory_report(&request).await;
+        assert_eq!(report.csns.len(), 2);
+        let storage = report.section("storage").unwrap();
+        assert!(storage.rows.iter().any(|r| r.value == "368640"));
+        assert!(
+            storage
+                .rows
+                .iter()
+                .any(|r| r.value == "90.00%" && r.tone == dirlark::report::Tone::Critical)
+        );
+        assert_eq!(report.section("indexes").unwrap().rows.len(), 2);
+        assert!(
+            report
+                .section("ous")
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.value == "42")
+        );
+        assert!(
+            report
+                .section("policy")
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.value == "14")
+        );
+        assert!(
+            report
+                .section("monitor")
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.value == "20240101000000Z")
+        );
+        assert!(
+            report
+                .section("limits")
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.value == "500")
+        );
+        assert!(
+            report
+                .section("topology")
+                .unwrap()
+                .rows
+                .iter()
+                .any(|r| r.value.contains("credentials=<redacted>"))
+        );
+        let markdown = report.markdown();
+        assert!(!markdown.contains("synthetic-hidden-value"));
+        assert!(!markdown.contains("pwdHistory"));
+        assert!(
+            server
+                .operations
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|op| matches!(op, 0x60 | 0x63))
+        );
+        client.disconnect().await;
     });
 }

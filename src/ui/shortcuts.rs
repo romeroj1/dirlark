@@ -7,6 +7,7 @@ use eframe::egui::{Key, KeyboardShortcut, Modifiers};
 pub const COMMAND_PALETTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 pub const BROWSE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num1);
 pub const SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num2);
+pub const DIRECTORY_REPORT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num4);
 pub const SCHEMA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num3);
 pub const DRAFT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
 pub const OPERATION_LOG: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::J);
@@ -21,6 +22,7 @@ pub fn help_rows() -> &'static [(&'static str, &'static str)] {
     &[
         ("Command palette", "Cmd/Ctrl+K"),
         ("Browse / Search sidebar", "Cmd/Ctrl+1, 2"),
+        ("Directory Report", "Cmd/Ctrl+4"),
         ("Schema browser", "Cmd/Ctrl+3"),
         ("Entry: Table / LDIF", "V"),
         ("Add attribute", "A"),
@@ -66,6 +68,6 @@ mod tests {
         assert!(joined.contains("Command palette"));
         assert!(joined.contains("Table / LDIF"));
         assert!(joined.contains("Operation log"));
-        assert!(!joined.contains("Cmd/Ctrl+4"));
+        assert!(joined.contains("Cmd/Ctrl+4"));
     }
 }

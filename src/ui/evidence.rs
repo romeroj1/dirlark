@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 
 pub const SCENES: &[&str] = &[
     "about",
+    "directory-report",
+    "directory-parity",
     "selection-empty",
     "selection-loading",
     "selection-credentials",
@@ -52,7 +54,7 @@ fn person(n: usize) -> Entry {
 }
 pub fn workspace(ctx: egui::Context, scene: &str, path: PathBuf) -> Workspace {
     assert!(SCENES.contains(&scene));
-    let mut app = Workspace::from_path(ctx, None, None, false);
+    let mut app = Workspace::from_path(ctx.clone(), None, None, false);
     app.evidence_readonly = true;
     app.smoke = Some(crate::smoke::SmokeCapture::for_scene(path, scene));
     app.profile = Profile {
@@ -86,6 +88,20 @@ pub fn workspace(ctx: egui::Context, scene: &str, path: PathBuf) -> Workspace {
         return app;
     }
     app.connected = true;
+    if scene == "directory-parity" {
+        let peer = app.active_tab_id;
+        app.open_new_connection_tab(&ctx);
+        app.connected = true;
+        app.profile.endpoint = "ldaps://directory.example.org:636".into();
+        app.report_modal = Some(super::report_modal::evidence_compare(
+            app.active_tab_id,
+            peer,
+        ));
+    }
+
+    if scene == "directory-report" {
+        app.report_modal = Some(super::report_modal::evidence(app.active_tab_id));
+    }
     app.roots = vec!["dc=example,dc=test".into()];
     app.status = "Connected · TLS certificate and hostname verified".into();
     let query = Query {

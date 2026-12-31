@@ -1,3 +1,4 @@
+mod report;
 use crate::{
     ldif::{AttributeChange, Change},
     model::{Entry, Profile, operational_attribute},
@@ -1111,6 +1112,7 @@ impl Directory {
 }
 // Deliberately no Debug: a queued request may contain a password or directory data.
 pub enum Request {
+    DirectoryReport(crate::report::Request),
     CredentialStatus,
     Connect(Profile, Zeroizing<String>, bool),
     Disconnect,
@@ -1211,6 +1213,31 @@ impl Worker {
             runtime.block_on(async move {
                 let mut directory: Option<Directory> = None;
                 while let Ok((generation, request)) = rx.recv() {
+                    if let Request::DirectoryReport(request) = request {
+                        let report = if let Some(directory) = directory.as_mut() {
+                            directory.directory_report(&request).await
+                        } else {
+                            let mut report = crate::report::Report::new(request.label.clone(), 0);
+                            let mut section = crate::report::Section::new(
+                                "identity",
+                                "Server identity / RootDSE",
+                            );
+                            section.state = crate::report::State::Error;
+                            section
+                                .notes
+                                .push("Connection is no longer available".into());
+                            report.sections.push(section);
+                            report
+                        };
+                        let _ = request.reply.send(crate::report::Reply {
+                            request_id: request.request_id,
+                            tab_id: request.tab_id,
+                            generation,
+                            report,
+                        });
+                        ctx.request_repaint();
+                        continue;
+                    }
                     let result = execute(&mut directory, request)
                         .await
                         .unwrap_or_else(Response::Error);
